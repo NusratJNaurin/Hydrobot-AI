@@ -1,8 +1,8 @@
 (function (global) {
   'use strict';
 
-  const MODE_KEY = 'hydrobot.dataMode.v1';
-  const LIVE_TEL_KEY = 'hydrobot.live.telemetry.v1';
+  const LEGACY_MODE_KEY = 'hydrobot.dataMode.v1';
+  const LEGACY_TEL_KEY = 'hydrobot.live.telemetry.v1';
   const MODES = Object.freeze({ SIMULATED: 'simulated', LIVE: 'live' });
   const METRIC_KEYS = ['temp', 'hum', 'co2', 'wt', 'ph', 'ec', 'res'];
 
@@ -11,41 +11,12 @@
   let liveTelemetryCache = {};
   let liveHistoryCache = {};
   let liveResourceSeries = [];
+  let currentMode = MODES.SIMULATED;
 
-  function readSavedMode() {
-    try {
-      const m = localStorage.getItem(MODE_KEY);
-      return m === MODES.LIVE ? MODES.LIVE : MODES.SIMULATED;
-    } catch {
-      return MODES.SIMULATED;
-    }
-  }
-
-  function loadPersistedTelemetry() {
-    try {
-      const raw = localStorage.getItem(LIVE_TEL_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        if (parsed.telemetry && typeof parsed.telemetry === 'object') liveTelemetryCache = parsed.telemetry;
-        if (parsed.telemetryHistory && typeof parsed.telemetryHistory === 'object') liveHistoryCache = parsed.telemetryHistory;
-        if (Array.isArray(parsed.resourceSeries)) liveResourceSeries = parsed.resourceSeries;
-      }
-    } catch {}
-  }
-
-  function savePersistedTelemetry() {
-    try {
-      localStorage.setItem(LIVE_TEL_KEY, JSON.stringify({
-        telemetry: liveTelemetryCache,
-        telemetryHistory: liveHistoryCache,
-        resourceSeries: liveResourceSeries,
-      }));
-    } catch {}
-  }
-
-  loadPersistedTelemetry();
-  let currentMode = readSavedMode();
+  try {
+    localStorage.removeItem(LEGACY_MODE_KEY);
+    localStorage.removeItem(LEGACY_TEL_KEY);
+  } catch {}
 
   function notify(reason = 'update') {
     listeners.forEach(fn => {
@@ -73,7 +44,6 @@
       const normalized = nextMode === MODES.LIVE ? MODES.LIVE : MODES.SIMULATED;
       if (normalized === currentMode) return false;
       currentMode = normalized;
-      try { localStorage.setItem(MODE_KEY, currentMode); } catch {}
       notify('mode');
       return true;
     },
@@ -84,19 +54,18 @@
     },
 
     hydrateLiveData({ telemetry, telemetryHistory, resourceSeries } = {}) {
-      if (telemetry && typeof telemetry === 'object') {
-        liveTelemetryCache = JSON.parse(JSON.stringify(telemetry));
-      }
-      if (telemetryHistory && typeof telemetryHistory === 'object') {
-        liveHistoryCache = JSON.parse(JSON.stringify(telemetryHistory));
-      }
-      if (Array.isArray(resourceSeries)) {
-        liveResourceSeries = resourceSeries
-          .filter(p => p && p.date && Number.isFinite(Number(p.water)) && Number.isFinite(Number(p.energy)))
-          .map(p => ({ date: String(p.date), water: Number(p.water), energy: Number(p.energy), source: p.source || 'manual' }))
-          .sort((a, b) => a.date.localeCompare(b.date));
-      }
-      savePersistedTelemetry();
+      liveTelemetryCache = (telemetry && typeof telemetry === 'object')
+        ? JSON.parse(JSON.stringify(telemetry))
+        : {};
+      liveHistoryCache = (telemetryHistory && typeof telemetryHistory === 'object')
+        ? JSON.parse(JSON.stringify(telemetryHistory))
+        : {};
+      liveResourceSeries = Array.isArray(resourceSeries)
+        ? resourceSeries
+            .filter(p => p && p.date && Number.isFinite(Number(p.water)) && Number.isFinite(Number(p.energy)))
+            .map(p => ({ date: String(p.date), water: Number(p.water), energy: Number(p.energy), source: p.source || 'manual' }))
+            .sort((a, b) => a.date.localeCompare(b.date))
+        : [];
       if (currentMode === MODES.LIVE) notify('hydrate');
     },
 
@@ -112,7 +81,10 @@
       liveTelemetryCache = {};
       liveHistoryCache = {};
       liveResourceSeries = [];
-      savePersistedTelemetry();
+      try {
+        localStorage.removeItem(LEGACY_MODE_KEY);
+        localStorage.removeItem(LEGACY_TEL_KEY);
+      } catch {}
       if (currentMode === MODES.LIVE) notify('hydrate');
     },
 
@@ -167,7 +139,6 @@
         changed = true;
       });
       if (changed) {
-        savePersistedTelemetry();
         if (currentMode === MODES.LIVE) notify('telemetry');
       }
       return changed;
@@ -180,7 +151,6 @@
             .map(p => ({ date: String(p.date), water: Number(p.water), energy: Number(p.energy), source: p.source || 'sensor' }))
             .sort((a, b) => a.date.localeCompare(b.date))
         : [];
-      savePersistedTelemetry();
       if (currentMode === MODES.LIVE) notify('resources');
     },
 
@@ -200,7 +170,6 @@
       else liveResourceSeries.push(nextPt);
       liveResourceSeries.sort((a, b) => a.date.localeCompare(b.date));
       if (liveResourceSeries.length > 365) liveResourceSeries = liveResourceSeries.slice(-365);
-      savePersistedTelemetry();
       if (currentMode === MODES.LIVE) notify('resources');
       return true;
     },
@@ -209,7 +178,6 @@
       const before = liveResourceSeries.length;
       liveResourceSeries = liveResourceSeries.filter(p => p.date !== date);
       if (liveResourceSeries.length !== before) {
-        savePersistedTelemetry();
         if (currentMode === MODES.LIVE) notify('resources');
         return true;
       }

@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const crypto = require('node:crypto');
 const { URL } = require('node:url');
 const { GoogleGenAI } = require('@google/genai');
 const diseaseAnalyzeHandler = require('./api/disease-analyze');
@@ -15,16 +16,28 @@ const MAX_STATE_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_DISEASE_BODY_BYTES = 8 * 1024 * 1024;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX_REQUESTS = 20;
+const DEMO_CREATE_WINDOW_MS = 10 * 60 * 1000;
+const DEMO_CREATE_MAX_SESSIONS = 40;
 const STATE_DATA_DIR = path.join(ROOT, 'data');
 const STATE_DATA_FILE = path.join(STATE_DATA_DIR, 'farm-state.json');
+const DEMO_STATE_FILE = path.join(STATE_DATA_DIR, 'demo-sessions.json');
+const DEMO_COOKIE_NAME = 'hb_demo';
+const DEMO_MAX_ENTRIES = 5;
+const MAX_STORED_DEMO_SESSIONS = 500;
+const EPHEMERAL_DEMO_SECRET = crypto.randomBytes(32);
 const ALLOWED_STATE_COLS = new Set([
   'farm', 'greenhouses', 'team', 'crops', 'batches', 'tasks', 'inventory',
   'movements', 'harvests', 'orders', 'expenses', 'targets', 'alerts', 'commands', 'readings'
+]);
+const DEMO_ENTRY_COLS = new Set([
+  'greenhouses', 'team', 'crops', 'batches', 'tasks', 'inventory',
+  'movements', 'harvests', 'orders', 'expenses', 'readings'
 ]);
 const VALID_TELEMETRY_KEYS = new Set(['temp', 'hum', 'co2', 'wt', 'ph', 'ec', 'res']);
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const rateBuckets = new Map();
 const stateRateBuckets = new Map();
+const demoSessionCreateBuckets = new Map();
 
 const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
@@ -174,8 +187,8 @@ function normalizeScopeFarmId(raw) {
   return /^[A-Za-z0-9_-]{1,64}$/.test(s) ? s : 'default';
 }
 
-function normalizeScopeMode(raw) {
-  return raw === 'simulated' ? 'simulated' : 'live';
+function normalizeScopeMode() {
+  return 'live';
 }
 
 function createEmptyBucket() {
@@ -238,6 +251,210 @@ function getScopeBucket(farmId, mode, authInfo = null) {
   return bucket;
 }
 
+/* ================= Isolated Demo Mode Sessions ================= */
+const DEMO_SEED_IDS = (() => {
+  let harvestCount = 0;
+  const plan = [[14, 0], [14, 3], [7, 6], [7, 9]];
+  for (const [every, offset] of plan) {
+    for (let d = -180 + offset; d <= -3; d += every) harvestCount += 1;
+  }
+  const harvests = new Set();
+  const orders = new Set();
+  for (let i = 0; i < harvestCount; i++) {
+    harvests.add(`H-${1001 + i}`);
+    orders.add(`SO-${2001 + i}`);
+  }
+  for (let i = 0; i < 5; i++) orders.add(`SO-${2101 + i}`);
+  const expenses = new Set();
+  for (let m = 5; m >= 0; m--) {
+    for (let ci = 0; ci < 6; ci++) expenses.add(`E-${m}-${ci}`);
+  }
+  const inventory = new Set();
+  for (let i = 1; i <= 12; i++) inventory.add(`I-${String(i).padStart(2, '0')}`);
+
+  return {
+    farm: new Set(['meta']),
+    greenhouses: new Set(['gh-a', 'gh-b', 'gh-c', 'gh-d']),
+    team: new Set(['p1', 'p2', 'p3', 'p4', 'p5']),
+    crops: new Set(['Lettuce', 'Tomato', 'Basil', 'Strawberry']),
+    batches: new Set(['B-101', 'B-102', 'B-103', 'B-201', 'B-202', 'B-301', 'B-302', 'B-401', 'B-402']),
+    tasks: new Set(['T-501', 'T-502', 'T-503', 'T-504', 'T-505', 'T-506', 'T-507', 'T-508', 'T-509']),
+    inventory,
+    movements: new Set(['M-01', 'M-02', 'M-03', 'M-04']),
+    harvests,
+    orders,
+    expenses,
+  };
+})();
+
+function isDemoSeedId(col, id) {
+  return Boolean(DEMO_SEED_IDS[col] && DEMO_SEED_IDS[col].has(String(id || '')));
+}
+
+function getDemoSessionSecret() {
+  loadEnv();
+  const envSecret = (process.env.DEMO_SESSION_SECRET || '').trim();
+  return envSecret ? Buffer.from(envSecret, 'utf8') : EPHEMERAL_DEMO_SECRET;
+}
+
+function signDemoSid(sid) {
+  const sig = crypto.createHmac('sha256', getDemoSessionSecret()).update(sid).digest('base64url');
+  return `${sid}.${sig}`;
+}
+
+function verifyDemoToken(rawToken) {
+  if (typeof rawToken !== 'string') return null;
+  const parts = rawToken.trim().split('.');
+  if (parts.length !== 2) return null;
+  const [sid, sig] = parts;
+  if (!/^[0-9a-f]{32}$/.test(sid) || !sig) return null;
+  const expected = crypto.createHmac('sha256', getDemoSessionSecret()).update(sid).digest('base64url');
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return null;
+  return crypto.timingSafeEqual(a, b) ? sid : null;
+}
+
+function parseCookies(req) {
+  const out = {};
+  const raw = String(req.headers.cookie || '');
+  if (!raw) return out;
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function buildDemoCookieHeader(req, sid) {
+  const token = signDemoSid(sid);
+  const isHttps = Boolean(req.socket?.encrypted) ||
+    String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+  const attrs = [
+    `${DEMO_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=604800',
+  ];
+  if (isHttps) {
+    attrs.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  return attrs.join('; ');
+}
+
+let demoCache = null;
+function loadDemoStore() {
+  if (demoCache) return demoCache;
+  let parsed = { sessions: {} };
+  try {
+    if (fs.existsSync(DEMO_STATE_FILE)) {
+      const raw = fs.readFileSync(DEMO_STATE_FILE, 'utf8');
+      const data = JSON.parse(raw);
+      if (data && typeof data === 'object' && data.sessions && typeof data.sessions === 'object') {
+        parsed = { sessions: sanitizePlainValue(data.sessions, 0) || {} };
+      }
+    }
+  } catch (e) {
+    console.warn('[demo-sessions] Unable to read saved demo file, initializing fresh store:', e?.message || e);
+  }
+  demoCache = parsed;
+  return demoCache;
+}
+
+function saveDemoStore() {
+  const store = loadDemoStore();
+  const keys = Object.keys(store.sessions);
+  if (keys.length > MAX_STORED_DEMO_SESSIONS) {
+    keys
+      .sort((a, b) => (store.sessions[a]?.updatedAt || 0) - (store.sessions[b]?.updatedAt || 0))
+      .slice(0, keys.length - MAX_STORED_DEMO_SESSIONS)
+      .forEach(k => { delete store.sessions[k]; });
+  }
+  fs.mkdirSync(STATE_DATA_DIR, { recursive: true });
+  const tmpFile = path.join(STATE_DATA_DIR, `demo-sessions.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tmpFile, JSON.stringify(store), 'utf8');
+  fs.renameSync(tmpFile, DEMO_STATE_FILE);
+}
+
+function createEmptyDemoBucket() {
+  const base = createEmptyBucket();
+  return {
+    ...base,
+    createdKeys: [],
+    createdAt: Date.now(),
+  };
+}
+
+function ensureDemoBucketShape(bucket) {
+  if (!bucket.collections || typeof bucket.collections !== 'object') bucket.collections = {};
+  ALLOWED_STATE_COLS.forEach(c => {
+    if (!bucket.collections[c] || typeof bucket.collections[c] !== 'object') bucket.collections[c] = {};
+  });
+  if (!bucket.telemetry || typeof bucket.telemetry !== 'object') bucket.telemetry = {};
+  if (!bucket.telemetryHistory || typeof bucket.telemetryHistory !== 'object') bucket.telemetryHistory = {};
+  if (!Array.isArray(bucket.resourceSeries)) bucket.resourceSeries = [];
+  if (!Array.isArray(bucket.createdKeys)) bucket.createdKeys = [];
+  return bucket;
+}
+
+function getExistingDemoSession(req) {
+  const cookies = parseCookies(req);
+  const sid = verifyDemoToken(cookies[DEMO_COOKIE_NAME]);
+  if (!sid) return null;
+  const store = loadDemoStore();
+  const bucket = store.sessions[sid];
+  if (!bucket || typeof bucket !== 'object') return null;
+  return { sid, bucket: ensureDemoBucketShape(bucket) };
+}
+
+function getOrCreateDemoSession(req) {
+  const existing = getExistingDemoSession(req);
+  if (existing) return { ...existing, isNew: false };
+
+  const now = Date.now();
+  const ip = getClientIp(req);
+  let rlEntry = demoSessionCreateBuckets.get(ip);
+  if (!rlEntry || now - rlEntry.windowStart > DEMO_CREATE_WINDOW_MS) {
+    rlEntry = { windowStart: now, count: 0 };
+    demoSessionCreateBuckets.set(ip, rlEntry);
+  }
+  rlEntry.count += 1;
+  if (rlEntry.count > DEMO_CREATE_MAX_SESSIONS) {
+    const retryAfter = Math.max(1, Math.ceil((rlEntry.windowStart + DEMO_CREATE_WINDOW_MS - now) / 1000));
+    throw Object.assign(new Error('Too many demo sessions created from this network. Please wait a few minutes.'), {
+      status: 429,
+      code: 'rate_limited',
+      retryAfter,
+    });
+  }
+
+  const sid = crypto.randomBytes(16).toString('hex');
+  const store = loadDemoStore();
+  store.sessions[sid] = createEmptyDemoBucket();
+  saveDemoStore();
+  return { sid, bucket: store.sessions[sid], isNew: true };
+}
+
+function demoMetaPayload(bucket) {
+  const createdKeys = Array.isArray(bucket.createdKeys) ? bucket.createdKeys : [];
+  const used = createdKeys.length;
+  return {
+    limit: DEMO_MAX_ENTRIES,
+    used,
+    remaining: Math.max(0, DEMO_MAX_ENTRIES - used),
+    createdKeys,
+  };
+}
+
 function verifySameOrigin(req) {
   const origin = req.headers.origin;
   if (!origin) return true;
@@ -283,6 +500,18 @@ async function verifySupabaseAuthIfConfigured(req) {
     throw Object.assign(new Error('Invalid user session.'), { status: 401, code: 'unauthorized' });
   }
   return { enforced: true, userId: user.id };
+}
+
+async function verifyAccountOrDemoSession(req) {
+  const auth = String(req.headers.authorization || '');
+  if (auth.trim()) {
+    return verifySupabaseAuthIfConfigured(req);
+  }
+  const demo = getExistingDemoSession(req);
+  if (demo) {
+    return { enforced: true, isDemo: true, demoSid: demo.sid };
+  }
+  return verifySupabaseAuthIfConfigured(req);
 }
 
 function sanitizeHttpUrl(raw) {
@@ -496,35 +725,10 @@ function serveStatic(req, res, pathname) {
   });
 }
 
-function parseCsvList(raw) {
-  return String(raw || '')
-    .split(',')
-    .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
-}
-
-function isEmailAllowedByServerAllowlist(email) {
-  loadEnv();
-  const allowedEmails = parseCsvList(process.env.ALLOWED_SIGNUP_EMAILS);
-  const allowedDomains = parseCsvList(process.env.ALLOWED_SIGNUP_DOMAINS);
-  if (!allowedEmails.length && !allowedDomains.length) return { configured: false, allowed: true };
-  const normalized = String(email || '').trim().toLowerCase();
-  const domain = normalized.includes('@') ? normalized.split('@').pop() : '';
-  return {
-    configured: true,
-    allowed: allowedEmails.includes(normalized) || Boolean(domain && allowedDomains.includes(domain)),
-  };
-}
-
 async function handleSignupCheck(body) {
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw Object.assign(new Error('Please enter a valid email address.'), { status: 400, code: 'invalid_email' });
-  }
-
-  const allowlist = isEmailAllowedByServerAllowlist(email);
-  if (allowlist.configured && !allowlist.allowed) {
-    throw Object.assign(new Error('Access restricted: This email address is not approved for registration.'), { status: 403, code: 'email_not_approved' });
   }
 
   loadEnv();
@@ -545,7 +749,7 @@ async function handleSignupCheck(body) {
     if (resp.ok) {
       const settings = await resp.json().catch(() => null);
       if (settings && settings.disable_signup === true) {
-        throw Object.assign(new Error('Public registration is disabled. Only invited or pre-approved accounts can sign in.'), {
+        throw Object.assign(new Error('Public sign-ups are currently disabled in the authentication provider.'), {
           status: 403,
           code: 'signup_disabled',
         });
@@ -559,7 +763,6 @@ async function handleSignupCheck(body) {
   return {
     allowed: true,
     supabaseConfigured: true,
-    allowlistEnforced: allowlist.configured,
   };
 }
 
@@ -608,7 +811,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
-      await verifySupabaseAuthIfConfigured(req);
+      await verifyAccountOrDemoSession(req);
       const body = await readBody(req);
       const data = await answerFarmQuestion(body);
       sendJson(res, 200, data);
@@ -633,7 +836,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     try {
-      await verifySupabaseAuthIfConfigured(req);
+      await verifyAccountOrDemoSession(req);
       loadEnv();
       const body = await readBody(req, MAX_DISEASE_BODY_BYTES);
       const data = await diseaseAnalyzeHandler.analyzePlantDisease(body);
@@ -643,6 +846,251 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, parsed.status || 500, { error: parsed.message, code: parsed.code || 'server_error' });
     }
     return;
+  }
+
+  if (url.pathname === '/api/demo/state') {
+    if (!verifySameOrigin(req)) {
+      return sendJson(res, 403, { error: 'Cross-origin requests are not allowed.', code: 'forbidden_origin' });
+    }
+    const maxReq = req.method === 'GET' ? 240 : 120;
+    const rl = checkRateLimit(req, stateRateBuckets, maxReq);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: 'Too many demo sync requests. Please wait a moment.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
+    }
+
+    if (req.method === 'GET') {
+      try {
+        const { sid, bucket, isNew } = getOrCreateDemoSession(req);
+        const since = Number(url.searchParams.get('since') || -1);
+        const extraHeaders = isNew ? { 'Set-Cookie': buildDemoCookieHeader(req, sid) } : {};
+        if (!isNew && Number.isFinite(since) && since >= 0 && since === bucket.revision) {
+          return sendJson(res, 200, {
+            ok: true,
+            unchanged: true,
+            mode: 'demo',
+            revision: bucket.revision,
+            updatedAt: bucket.updatedAt,
+            demoMeta: demoMetaPayload(bucket),
+          }, extraHeaders);
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          unchanged: false,
+          mode: 'demo',
+          revision: bucket.revision,
+          updatedAt: bucket.updatedAt,
+          collections: bucket.collections,
+          telemetry: bucket.telemetry,
+          telemetryHistory: bucket.telemetryHistory,
+          resourceSeries: bucket.resourceSeries,
+          demoMeta: demoMetaPayload(bucket),
+        }, extraHeaders);
+      } catch (error) {
+        const status = Number(error?.status) || 500;
+        const headers = error?.retryAfter ? { 'Retry-After': String(error.retryAfter) } : {};
+        return sendJson(res, status, { error: error?.message || 'Unable to initialize demo session.', code: error?.code || 'server_error' }, headers);
+      }
+    }
+
+    if (req.method === 'PUT' || req.method === 'POST') {
+      const ctype = String(req.headers['content-type'] || '').toLowerCase();
+      if (!ctype.includes('application/json')) {
+        return sendJson(res, 415, { error: 'Content-Type must be application/json.', code: 'unsupported_media_type' });
+      }
+      const session = getExistingDemoSession(req);
+      if (!session) {
+        return sendJson(res, 401, {
+          error: 'Active demo session is required. Reload Demo Mode to start a visitor session.',
+          code: 'demo_session_required',
+        });
+      }
+      const { bucket } = session;
+      try {
+        const body = await readBody(req, MAX_STATE_BODY_BYTES);
+        const op = String(body.op || 'put');
+        const nextCreated = [...bucket.createdKeys];
+        const pendingWrites = [];
+
+        const stagePut = (col, rawDoc) => {
+          if (!ALLOWED_STATE_COLS.has(col)) {
+            throw Object.assign(new Error('Invalid collection name.'), { status: 400, code: 'invalid_collection' });
+          }
+          const doc = sanitizePlainValue(rawDoc);
+          const docId = typeof doc?.id === 'string' ? doc.id.trim().slice(0, 80) : '';
+          if (!doc || !docId || UNSAFE_KEYS.has(docId)) {
+            throw Object.assign(new Error('Record must include a valid string id.'), { status: 400, code: 'invalid_record' });
+          }
+          if (doc._deleted) {
+            return stageRemove(col, docId);
+          }
+          if (col === 'farm' && docId !== 'meta') {
+            throw Object.assign(new Error('Only primary farm settings can be edited in Demo Mode.'), { status: 403, code: 'demo_forbidden' });
+          }
+          delete doc._deleted;
+          doc.id = docId;
+
+          const isSeed = isDemoSeedId(col, docId);
+          if (isSeed) {
+            doc.demo = true;
+          } else {
+            doc.demo = false;
+            const entryKey = `${col}:${docId}`;
+            const alreadyStored = Boolean(bucket.collections[col]?.[docId]);
+            if (DEMO_ENTRY_COLS.has(col) && !alreadyStored && !nextCreated.includes(entryKey)) {
+              if (nextCreated.length >= DEMO_MAX_ENTRIES) {
+                throw Object.assign(
+                  new Error(`Demo limit reached: you can add up to ${DEMO_MAX_ENTRIES} data entries in Demo Mode. Create an account for unlimited records.`),
+                  { status: 403, code: 'demo_limit_reached' }
+                );
+              }
+              nextCreated.push(entryKey);
+            }
+          }
+          pendingWrites.push({ type: 'put', col, id: docId, doc });
+        };
+
+        const stageRemove = (col, rawId) => {
+          const id = typeof rawId === 'string' ? rawId.trim().slice(0, 80) : '';
+          if (!ALLOWED_STATE_COLS.has(col) || !id || UNSAFE_KEYS.has(id)) {
+            throw Object.assign(new Error('Valid collection and record id are required.'), { status: 400, code: 'invalid_record' });
+          }
+          if (isDemoSeedId(col, id)) {
+            throw Object.assign(new Error('Pre-populated demo data cannot be deleted.'), {
+              status: 403,
+              code: 'demo_delete_forbidden',
+            });
+          }
+          pendingWrites.push({ type: 'remove', col, id });
+        };
+
+        if (op === 'put') {
+          stagePut(String(body.col || '').trim(), body.doc);
+        } else if (op === 'remove') {
+          stageRemove(String(body.col || '').trim(), body.id);
+        } else if (op === 'merge') {
+          const cols = body.collections && typeof body.collections === 'object' && !Array.isArray(body.collections) ? body.collections : null;
+          if (!cols) {
+            return sendJson(res, 400, { error: 'Collections object is required.', code: 'bad_request' });
+          }
+          for (const [col, recordsMap] of Object.entries(cols)) {
+            if (!ALLOWED_STATE_COLS.has(col) || !recordsMap || typeof recordsMap !== 'object' || Array.isArray(recordsMap)) continue;
+            for (const [recId, rec] of Object.entries(recordsMap)) {
+              if (UNSAFE_KEYS.has(recId) || !rec || typeof rec !== 'object') continue;
+              const safeId = String(rec.id || recId).trim().slice(0, 80);
+              if (rec._deleted) stageRemove(col, safeId);
+              else stagePut(col, { ...rec, id: safeId });
+            }
+          }
+        } else {
+          return sendJson(res, 400, { error: 'Unsupported state operation.', code: 'bad_request' });
+        }
+
+        let finalCreated = nextCreated;
+        for (const w of pendingWrites) {
+          if (w.type === 'put') {
+            bucket.collections[w.col][w.id] = w.doc;
+          } else if (w.type === 'remove') {
+            delete bucket.collections[w.col][w.id];
+            const entryKey = `${w.col}:${w.id}`;
+            finalCreated = finalCreated.filter(k => k !== entryKey);
+          }
+        }
+        bucket.createdKeys = finalCreated;
+        bucket.revision += 1;
+        bucket.updatedAt = Date.now();
+        saveDemoStore();
+        return sendJson(res, 200, {
+          ok: true,
+          mode: 'demo',
+          revision: bucket.revision,
+          updatedAt: bucket.updatedAt,
+          demoMeta: demoMetaPayload(bucket),
+        });
+      } catch (error) {
+        const status = Number(error?.status) || 500;
+        return sendJson(res, status, {
+          error: error?.message || 'Unable to save demo state.',
+          code: error?.code || 'server_error',
+          demoMeta: demoMetaPayload(bucket),
+        });
+      }
+    }
+
+    return sendJson(res, 405, { error: 'Method not allowed.' });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/demo/resources') {
+    if (!verifySameOrigin(req)) {
+      return sendJson(res, 403, { error: 'Cross-origin requests are not allowed.', code: 'forbidden_origin' });
+    }
+    const ctype = String(req.headers['content-type'] || '').toLowerCase();
+    if (!ctype.includes('application/json')) {
+      return sendJson(res, 415, { error: 'Content-Type must be application/json.', code: 'unsupported_media_type' });
+    }
+    const rl = checkRateLimit(req, stateRateBuckets, 120);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: 'Too many resource updates.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
+    }
+    const session = getExistingDemoSession(req);
+    if (!session) {
+      return sendJson(res, 401, {
+        error: 'Active demo session is required. Reload Demo Mode to start a visitor session.',
+        code: 'demo_session_required',
+      });
+    }
+    const { bucket } = session;
+    try {
+      const body = await readBody(req, MAX_API_BODY_BYTES);
+      const op = String(body.op || 'upsert');
+      const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date.trim()) ? body.date.trim() : '';
+      if (!date) {
+        return sendJson(res, 400, { error: 'Valid YYYY-MM-DD date is required.', code: 'invalid_date' });
+      }
+      if (op === 'delete') {
+        bucket.resourceSeries = bucket.resourceSeries.filter(p => p.date !== date);
+        const entryKey = `resources:${date}`;
+        bucket.createdKeys = bucket.createdKeys.filter(k => k !== entryKey);
+      } else {
+        const water = Number(body.water);
+        const energy = Number(body.energy);
+        if (!Number.isFinite(water) || water < 0 || !Number.isFinite(energy) || energy < 0) {
+          return sendJson(res, 400, { error: 'Water and energy must be numbers 0 or greater.', code: 'bad_request' });
+        }
+        const entryKey = `resources:${date}`;
+        const exists = bucket.resourceSeries.some(p => p.date === date);
+        if (!exists && !bucket.createdKeys.includes(entryKey)) {
+          if (bucket.createdKeys.length >= DEMO_MAX_ENTRIES) {
+            return sendJson(res, 403, {
+              error: `Demo limit reached: you can add up to ${DEMO_MAX_ENTRIES} data entries in Demo Mode. Create an account for unlimited records.`,
+              code: 'demo_limit_reached',
+              demoMeta: demoMetaPayload(bucket),
+            });
+          }
+          bucket.createdKeys.push(entryKey);
+        }
+        const source = typeof body.source === 'string' && body.source.trim() ? body.source.trim().slice(0, 40) : 'manual';
+        const nextPt = { date, water: +water.toFixed(1), energy: +energy.toFixed(1), source };
+        const idx = bucket.resourceSeries.findIndex(p => p.date === date);
+        if (idx >= 0) bucket.resourceSeries[idx] = nextPt;
+        else bucket.resourceSeries.push(nextPt);
+        bucket.resourceSeries.sort((a, b) => a.date.localeCompare(b.date));
+        if (bucket.resourceSeries.length > 365) bucket.resourceSeries = bucket.resourceSeries.slice(-365);
+      }
+      bucket.revision += 1;
+      bucket.updatedAt = Date.now();
+      saveDemoStore();
+      return sendJson(res, 200, {
+        ok: true,
+        mode: 'demo',
+        revision: bucket.revision,
+        updatedAt: bucket.updatedAt,
+        resourceSeries: bucket.resourceSeries,
+        demoMeta: demoMetaPayload(bucket),
+      });
+    } catch (error) {
+      const status = Number(error?.status) || 500;
+      return sendJson(res, status, { error: error?.message || 'Unable to save demo resource usage.', code: error?.code || 'server_error' });
+    }
   }
 
   if (url.pathname === '/api/farm-state') {
@@ -658,7 +1106,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET') {
       try {
         const authInfo = await verifySupabaseAuthIfConfigured(req);
-        const mode = normalizeScopeMode(url.searchParams.get('mode'));
+        const mode = 'live';
         const farmId = normalizeScopeFarmId(url.searchParams.get('farmId'));
         const since = Number(url.searchParams.get('since') || -1);
         const bucket = getScopeBucket(farmId, mode, authInfo);
@@ -691,7 +1139,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const authInfo = await verifySupabaseAuthIfConfigured(req);
         const body = await readBody(req, MAX_STATE_BODY_BYTES);
-        const mode = normalizeScopeMode(body.mode);
+        const mode = 'live';
         const farmId = normalizeScopeFarmId(body.farmId);
         const bucket = getScopeBucket(farmId, mode, authInfo);
         const op = String(body.op || 'put');
@@ -706,8 +1154,13 @@ const server = http.createServer(async (req, res) => {
           if (!doc || !docId || UNSAFE_KEYS.has(docId)) {
             return sendJson(res, 400, { error: 'Record must include a valid string id.', code: 'invalid_record' });
           }
-          doc.id = docId;
-          bucket.collections[col][docId] = doc;
+          if (doc._deleted) {
+            delete bucket.collections[col][docId];
+          } else {
+            doc.id = docId;
+            delete doc.demo;
+            bucket.collections[col][docId] = doc;
+          }
         } else if (op === 'remove') {
           const col = String(body.col || '').trim();
           const id = typeof body.id === 'string' ? body.id.trim().slice(0, 80) : '';
@@ -731,6 +1184,7 @@ const server = http.createServer(async (req, res) => {
                 delete bucket.collections[col][safeId];
               } else {
                 cleanRec.id = safeId;
+                delete cleanRec.demo;
                 bucket.collections[col][safeId] = cleanRec;
               }
             }
@@ -866,13 +1320,9 @@ const server = http.createServer(async (req, res) => {
     loadEnv();
     const sbUrl = (process.env.SUPABASE_URL || '').trim();
     const sbAnon = (process.env.SUPABASE_ANON_KEY || '').trim();
-    const allowedEmails = (process.env.ALLOWED_SIGNUP_EMAILS || '').trim();
-    const allowedDomains = (process.env.ALLOWED_SIGNUP_DOMAINS || '').trim();
     sendJson(res, 200, {
       supabaseUrl: sbUrl,
       supabaseAnonKey: sbAnon,
-      allowedEmails,
-      allowedDomains,
     });
     return;
   }

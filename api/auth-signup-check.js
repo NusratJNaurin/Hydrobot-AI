@@ -47,25 +47,6 @@ function verifySameOrigin(req) {
   return originHost === hostHeader;
 }
 
-function parseCsvList(raw) {
-  return String(raw || '')
-    .split(',')
-    .map(s => s.trim().toLowerCase())
-    .filter(Boolean);
-}
-
-function isEmailAllowedByServerAllowlist(email) {
-  const allowedEmails = parseCsvList(process.env.ALLOWED_SIGNUP_EMAILS);
-  const allowedDomains = parseCsvList(process.env.ALLOWED_SIGNUP_DOMAINS);
-  if (!allowedEmails.length && !allowedDomains.length) return { configured: false, allowed: true };
-
-  const normalized = String(email || '').trim().toLowerCase();
-  const domain = normalized.includes('@') ? normalized.split('@').pop() : '';
-  const emailMatch = allowedEmails.includes(normalized);
-  const domainMatch = Boolean(domain && allowedDomains.includes(domain));
-  return { configured: true, allowed: emailMatch || domainMatch };
-}
-
 module.exports = async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -109,16 +90,6 @@ module.exports = async function handler(req, res) {
     return;
   }
 
-  const allowlist = isEmailAllowedByServerAllowlist(email);
-  if (allowlist.configured && !allowlist.allowed) {
-    res.status(403).json({
-      allowed: false,
-      code: 'email_not_approved',
-      error: 'Access restricted: This email address is not approved for registration.',
-    });
-    return;
-  }
-
   const sbUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
   const sbAnon = (process.env.SUPABASE_ANON_KEY || '').trim();
   if (!sbUrl || !sbAnon || sbUrl === 'https://your-project.supabase.co' || sbAnon === 'your-anon-key') {
@@ -144,7 +115,7 @@ module.exports = async function handler(req, res) {
           supabaseConfigured: true,
           signupDisabled: true,
           code: 'signup_disabled',
-          error: 'Public registration is disabled. Only invited or pre-approved accounts can sign in.',
+          error: 'Public sign-ups are currently disabled in the authentication provider.',
         });
         return;
       }
@@ -156,6 +127,5 @@ module.exports = async function handler(req, res) {
   res.status(200).json({
     allowed: true,
     supabaseConfigured: true,
-    allowlistEnforced: allowlist.configured,
   });
 };

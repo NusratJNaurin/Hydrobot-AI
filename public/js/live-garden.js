@@ -297,7 +297,8 @@
 
     // Persist command to Supabase equipment_commands via RLS when authenticated on a real Supabase farm
     const hasValidFarmUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(AuthState?.currentFarmId || '').trim());
-    if (typeof sbClient !== 'undefined' && sbClient && AuthState.session && !AuthState.isDemoAuth && hasValidFarmUuid) {
+    const isAcct = typeof isAccountAppMode === 'function' ? isAccountAppMode() : Boolean(AuthState?.session && !AuthState?.isDemoAuth);
+    if (isAcct && typeof sbClient !== 'undefined' && sbClient && AuthState.session && !AuthState.isDemoAuth && hasValidFarmUuid) {
       if (typeof logEquipmentCommand === 'function') {
         await logEquipmentCommand({
           device: 'pump-1',
@@ -806,7 +807,7 @@
     row.innerHTML = `
       <span class="badge b-${stCls}">Garden: ${stText}</span>
       <span class="lg-conn-pill"><span class="lg-pulse-dot" style="background:var(--${sim ? 'info' : newest ? 'ok' : 'muted'})"></span>${sim ? 'Simulator Feed' : newest ? 'Live Feed' : 'Waiting for Sensor Data'}</span>
-      <span class="${sim ? 'lg-sim-badge' : 'tag live'}">${sim ? 'SIMULATED · Demo sensors (not real hardware)' : 'LIVE DATA'}</span>
+      <span class="${sim ? 'lg-sim-badge' : 'tag live'}">${sim ? 'DEMO MODE · Simulated sensors (not real hardware)' : 'REAL ACCOUNT · Live Data'}</span>
       <span class="tag">${esc(pumpBadge)}</span>
       <span class="tag" data-lg-top-age>${updatedAgoText(newest || null)}</span>
     `;
