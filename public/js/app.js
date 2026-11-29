@@ -1925,7 +1925,7 @@ function modeBarHtml() {
     const used = Number(Store.demoMeta?.used || 0);
     const limit = Number(Store.demoMeta?.limit || DEMO_MAX_ENTRIES);
     return `
-      <div class="mode-pill is-demo" title="Pre-populated sample farm. Add up to ${limit} entries; original demo data cannot be deleted.">
+      <div class="mode-pill is-demo" title="Pre-populated sample farm. Add up to ${limit} entries">
         <span class="mode-pill-dot" aria-hidden="true"></span>
         <span>Demo Mode</span>
         <span class="mode-counter ${used >= limit ? 'is-full' : ''}">${used}/${limit} added</span>
@@ -2104,7 +2104,7 @@ function vDashboard() {
   const demoLimit = Number(Store.demoMeta?.limit || DEMO_MAX_ENTRIES);
   const demoRem = Math.max(0, demoLimit - demoUsed);
   const demoBanner = isDemoAppMode()
-    ? `<div class="hb-demo-banner"><div><b>Demo Mode (No Login)</b> · Isolated visitor session. Edit existing records or add up to <b>${demoLimit}</b> new entries (<b>${demoRem}</b> remaining). Original demo data cannot be deleted.</div><div class="toolbar"><button type="button" class="btn sm primary" data-act="exit-to-auth" data-view="signup">Create free account</button><button type="button" class="btn sm" data-act="exit-to-auth" data-view="signin">Sign in</button></div></div>`
+    ? `<div class="hb-demo-banner"><div><b>Demo Mode</b> · Edit existing records or add up to <b>${demoLimit}</b> new entries (<b>${demoRem}</b> remaining).</div><div class="toolbar"><button type="button" class="btn sm primary" data-act="exit-to-auth" data-view="signup">Create free account</button><button type="button" class="btn sm" data-act="exit-to-auth" data-view="signin">Sign in</button></div></div>`
     : '';
   return `
   ${pageHead('Dashboard', `${greeting}, ${esc(currentUser().name.split(' ')[0])} · ${esc(activeFarmName())} · ${fmtDL(dOff(0))}`, `${dataModeTag()}<a class="btn" href="#alerts">${ic('bell')}Alerts (${al.length})</a>${can('tasks') ? `<button class="btn primary" data-act="task-new">${ic('plus')}New task</button>` : ''}`)}
