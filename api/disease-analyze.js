@@ -1,9 +1,8 @@
 'use strict';
 
 const { GoogleGenAI, Type } = require('@google/genai');
+const { httpError, verifySupabaseBearerAuth, verifySameOrigin, createRateLimiter } = require('./_auth');
 
-const RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const RATE_LIMIT_MAX_REQUESTS = 15;
 const MAX_IMAGE_BASE64_BYTES = 6 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const VALID_CATEGORIES = new Set([
@@ -19,84 +18,9 @@ const VALID_CATEGORIES = new Set([
 const VALID_SEVERITIES = new Set(['None', 'Mild', 'Moderate', 'Severe', 'Undetermined']);
 const VALID_QUALITIES = new Set(['clear', 'uncertain', 'unusable']);
 
-const rateBuckets = new Map();
+const rateLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 15, maxBuckets: 2000 });
 
-function httpError(message, status, code) {
-  const err = new Error(message);
-  err.status = status;
-  err.code = code;
-  err.isHttpError = true;
-  return err;
-}
 
-function getClientIp(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress || 'unknown';
-}
-
-function checkRateLimit(req) {
-  const now = Date.now();
-  const ip = getClientIp(req);
-  if (rateBuckets.size > 2000) {
-    for (const [k, v] of rateBuckets.entries()) {
-      if (now - v.windowStart > RATE_LIMIT_WINDOW_MS) rateBuckets.delete(k);
-    }
-  }
-  let entry = rateBuckets.get(ip);
-  if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
-    entry = { windowStart: now, count: 0 };
-    rateBuckets.set(ip, entry);
-  }
-  entry.count += 1;
-  if (entry.count > RATE_LIMIT_MAX_REQUESTS) {
-    return {
-      allowed: false,
-      retryAfter: Math.max(1, Math.ceil((entry.windowStart + RATE_LIMIT_WINDOW_MS - now) / 1000)),
-    };
-  }
-  return { allowed: true };
-}
-
-function verifySameOrigin(req) {
-  const origin = req.headers.origin;
-  if (!origin) return true;
-  let originHost;
-  try {
-    originHost = new URL(origin).host.toLowerCase();
-  } catch {
-    return false;
-  }
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  if (!hostHeader) return false;
-  return originHost === hostHeader;
-}
-
-async function verifySupabaseAuthIfConfigured(req) {
-  const sbUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
-  const sbAnon = (process.env.SUPABASE_ANON_KEY || '').trim();
-  if (!sbUrl || !sbAnon || sbUrl === 'https://your-project.supabase.co' || sbAnon === 'your-anon-key') {
-    return { enforced: false };
-  }
-  const auth = String(req.headers.authorization || '');
-  const match = auth.match(/^Bearer\s+([A-Za-z0-9._~+/-]+=*)$/i);
-  if (!match) throw httpError('Authentication required.', 401, 'unauthorized');
-
-  const resp = await fetch(`${sbUrl}/auth/v1/user`, {
-    method: 'GET',
-    headers: {
-      apikey: sbAnon,
-      Authorization: `Bearer ${match[1]}`,
-    },
-  });
-  if (!resp.ok) throw httpError('Invalid or expired session.', 401, 'unauthorized');
-  const user = await resp.json().catch(() => null);
-  if (!user || !user.id) throw httpError('Invalid user session.', 401, 'unauthorized');
-  return { enforced: true, userId: user.id };
-}
 
 function parseImageInput(body) {
   const rawDataUrl = typeof body.imageDataUrl === 'string' ? body.imageDataUrl.trim() : '';
@@ -181,7 +105,7 @@ function parseGeminiError(error) {
     status === 403
   ) {
     return {
-      message: 'Vision AI authentication failed. Check the GEMINI_API_KEY configuration in Settings > Secrets.',
+      message: 'Vision AI authentication failed.',
       code: 'provider_auth_error',
       status: 502,
     };
@@ -204,12 +128,17 @@ function parseGeminiError(error) {
   }
 
   if (status >= 400 && status < 500) {
-    return { message: rawMessage, code, status };
+    console.error(`[disease-analyze] Upstream 4xx error (${status}):`, rawMessage);
+    return {
+      message: 'Vision AI image analysis could not process this request. Please try again.',
+      code: 'provider_error',
+      status: 502,
+    };
   }
 
   return {
     message: 'Vision AI image analysis is temporarily unavailable. Please try again shortly.',
-    code,
+    code: 'provider_error',
     status: status >= 500 ? status : 500,
   };
 }
@@ -374,7 +303,7 @@ async function analyzePlantDisease(body) {
     .replace(/^(['"])(.*)\1$/, '$2')
     .trim();
   if (!apiKey) {
-    throw httpError('Vision AI service is not configured. Check GEMINI_API_KEY in Settings > Secrets.', 503, 'not_configured');
+    throw httpError('Vision AI service is not configured.', 503, 'not_configured');
   }
 
   const ai = new GoogleGenAI({
@@ -488,7 +417,7 @@ async function handler(req, res) {
     return;
   }
 
-  const rl = checkRateLimit(req);
+  const rl = rateLimiter.check(req);
   if (!rl.allowed) {
     res.setHeader('Retry-After', String(rl.retryAfter));
     res.status(429).json({
@@ -499,7 +428,7 @@ async function handler(req, res) {
   }
 
   try {
-    await verifySupabaseAuthIfConfigured(req);
+    await verifySupabaseBearerAuth(req);
 
     let body = req.body;
     if (typeof body === 'string') {

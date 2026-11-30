@@ -352,7 +352,7 @@ const Store = {
   },
   async loadActiveMode() {
     this.setupSyncListeners();
-    if (isAccountAppMode()) {
+    if (isAccountAppMode() && AuthState.session?.access_token) {
       this.mode = 'loading';
       const ok = await this.loadAccountFromBackend();
       this.mode = ok ? 'backend' : 'idle';
@@ -360,14 +360,23 @@ const Store = {
       return ok;
     }
     if (isDemoAppMode()) {
-      this.mode = 'loading';
-      const ok = await this.loadDemoFromBackend();
-      this.mode = ok ? 'backend' : 'local';
-      if (ok) this.startPolling();
-      return ok;
+      this.stopPolling();
+      this.loadDemoLocal();
+      this.mode = 'local';
+      return true;
     }
+    this.stopPolling();
     this.mode = 'idle';
     return false;
+  },
+  loadDemoLocal() {
+    this.resetCollections(this.demoData);
+    this.demoMeta = { limit: DEMO_MAX_ENTRIES, used: 0, remaining: DEMO_MAX_ENTRIES, createdKeys: [] };
+    this.rev.demo = 0;
+    this.syncError = null;
+    this.error = null;
+    window.HydrobotData?.clearAllLiveData?.();
+    window.HydrobotData?.setMode?.('simulated');
   },
   setupSyncListeners() {
     if (this._listenersWired) return;
@@ -377,7 +386,7 @@ const Store = {
         const msg = ev?.data;
         if (!msg || typeof msg !== 'object') return;
         if (msg.type === 'state_changed' && this.mode === 'backend') {
-          if ((msg.mode === 'demo' && isDemoAppMode()) || (msg.mode === 'account' && isAccountAppMode())) {
+          if (msg.mode === 'account' && isAccountAppMode() && AuthState.session?.access_token) {
             this.syncIncremental();
           }
         }
@@ -392,24 +401,10 @@ const Store = {
       });
     }
   },
-  async fetchDemoState(since = -1) {
-    const qs = since >= 0 ? `?since=${since}` : '';
-    const res = await fetch(`/api/demo/state${qs}`, {
-      method: 'GET',
-      cache: 'no-store',
-      credentials: 'same-origin',
-    });
-    if (res.status === 404 || res.status === 405) return { unavailable: true };
-    const data = await res.json().catch(() => null);
-    if (!res.ok) {
-      const err = new Error(data?.error || `Demo sync failed (${res.status}).`);
-      err.status = res.status;
-      err.code = data?.code || 'sync_error';
-      throw err;
-    }
-    return data;
-  },
   async fetchAccountState(since = -1) {
+    if (!isAccountAppMode() || !AuthState.session?.access_token) {
+      return { unavailable: true };
+    }
     const farmId = encodeURIComponent(this.scopeFarmId());
     const qs = `mode=live&farmId=${farmId}${since >= 0 ? `&since=${since}` : ''}`;
     const res = await fetch(`/api/farm-state?${qs}`, {
@@ -427,39 +422,8 @@ const Store = {
     }
     return data;
   },
-  async loadDemoFromBackend() {
-    this.resetCollections(this.demoData);
-    this.demoMeta = { limit: DEMO_MAX_ENTRIES, used: 0, remaining: DEMO_MAX_ENTRIES, createdKeys: [] };
-    this.rev.demo = -1;
-    window.HydrobotData?.clearAllLiveData?.();
-    try {
-      const res = await this.fetchDemoState(-1);
-      if (res?.unavailable) {
-        this.syncError = null;
-        return false;
-      }
-      if (res && !res.unchanged) {
-        COLS.forEach(c => { this.demoData[c] = res.collections?.[c] || {}; });
-        this.rev.demo = Number(res.revision) || 0;
-        if (res.demoMeta) this.demoMeta = res.demoMeta;
-        if (window.HydrobotData) {
-          window.HydrobotData.hydrateLiveData({
-            telemetry: res.telemetry || {},
-            telemetryHistory: res.telemetryHistory || {},
-            resourceSeries: res.resourceSeries || [],
-          });
-        }
-      }
-      this.syncError = null;
-      this.error = null;
-      return true;
-    } catch (e) {
-      console.warn('Demo state load failed:', e);
-      this.syncError = e?.message || 'Unable to load isolated demo session.';
-      return false;
-    }
-  },
   async loadAccountFromBackend() {
+    if (!isAccountAppMode() || !AuthState.session?.access_token) return false;
     this.resetCollections(this.accountData);
     this.rev.account = -1;
     window.HydrobotData?.clearAllLiveData?.();
@@ -548,45 +512,12 @@ const Store = {
   },
   async syncIncremental() {
     if (this.mode !== 'backend' || document.hidden) return;
-    if (isAccountAppMode()) {
-      if (!AuthState.session) return;
-      try {
-        const res = await this.fetchAccountState(this.rev.account);
-        if (res && !res.unavailable && !res.unchanged) {
-          COLS.forEach(c => { this.accountData[c] = res.collections?.[c] || {}; });
-          this.rev.account = Number(res.revision) || this.rev.account;
-          if (window.HydrobotData) {
-            window.HydrobotData.hydrateLiveData({
-              telemetry: res.telemetry || {},
-              telemetryHistory: res.telemetryHistory || {},
-              resourceSeries: res.resourceSeries || [],
-            });
-          }
-          this.syncError = null;
-          window.LiveGardenUI?.updateInPlace?.();
-          scheduleRender();
-        }
-        if (window.SupabaseSync) {
-          const now = Date.now();
-          if (!this._lastSbPullAt || now - this._lastSbPullAt >= 30000) {
-            this._lastSbPullAt = now;
-            await window.SupabaseSync.pullAll({ pushLocalFirst: false });
-          }
-        }
-      } catch (e) {
-        if (e?.status !== 401 && e?.status !== 429) {
-          this.syncError = e?.message || 'Background sync interrupted.';
-        }
-      }
-      return;
-    }
-    if (isDemoAppMode()) {
-      try {
-        const res = await this.fetchDemoState(this.rev.demo);
-        if (!res || res.unavailable || res.unchanged) return;
-        COLS.forEach(c => { this.demoData[c] = res.collections?.[c] || {}; });
-        this.rev.demo = Number(res.revision) || this.rev.demo;
-        if (res.demoMeta) this.demoMeta = res.demoMeta;
+    if (!isAccountAppMode() || !AuthState.session?.access_token) return;
+    try {
+      const res = await this.fetchAccountState(this.rev.account);
+      if (res && !res.unavailable && !res.unchanged) {
+        COLS.forEach(c => { this.accountData[c] = res.collections?.[c] || {}; });
+        this.rev.account = Number(res.revision) || this.rev.account;
         if (window.HydrobotData) {
           window.HydrobotData.hydrateLiveData({
             telemetry: res.telemetry || {},
@@ -597,16 +528,29 @@ const Store = {
         this.syncError = null;
         window.LiveGardenUI?.updateInPlace?.();
         scheduleRender();
-      } catch (e) {
-        if (e?.status !== 401 && e?.status !== 429) {
-          this.syncError = e?.message || 'Demo sync interrupted.';
+      }
+      if (window.SupabaseSync) {
+        const now = Date.now();
+        if (!this._lastSbPullAt || now - this._lastSbPullAt >= 30000) {
+          this._lastSbPullAt = now;
+          await window.SupabaseSync.pullAll({ pushLocalFirst: false });
         }
+      }
+    } catch (e) {
+      if (e?.status !== 401 && e?.status !== 429) {
+        this.syncError = e?.message || 'Background sync interrupted.';
       }
     }
   },
   startPolling() {
-    if (this.pollTimer) return;
+    if (this.pollTimer || !isAccountAppMode() || !AuthState.session?.access_token) return;
     this.pollTimer = setInterval(() => { this.syncIncremental(); }, 5000);
+  },
+  stopPolling() {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
   },
   all(col) {
     if (isAccountAppMode()) {
@@ -622,7 +566,8 @@ const Store = {
   get(col, id) { return this.all(col).find(d => d.id === id); },
   async put(col, doc) {
     if (isDemoAppMode()) {
-      if (this.willConsumeDemoSlot(col, doc.id) && this.demoLimitReached()) {
+      const consumesSlot = this.willConsumeDemoSlot(col, doc.id);
+      if (consumesSlot && this.demoLimitReached()) {
         promptCreateAccountModal();
         throw Object.assign(new Error(`Demo limit reached (${DEMO_MAX_ENTRIES} entries). Create an account to add more.`), { code: 'demo_limit_reached', handledModal: true });
       }
@@ -633,44 +578,27 @@ const Store = {
         updatedAt: Date.now(),
         updatedBy: currentUser().name,
       }));
-      const prev = this.demoData[col][doc.id];
       this.demoData[col] = { ...this.demoData[col], [doc.id]: clean };
-      try {
-        if (this.mode === 'backend') {
-          const res = await fetch('/api/demo/state', {
-            method: 'PUT',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ op: 'put', col, id: clean.id, doc: clean }),
-          });
-          const out = await res.json().catch(() => null);
-          if (out?.demoMeta) this.demoMeta = out.demoMeta;
-          if (!res.ok) {
-            const err = new Error(out?.error || 'Could not save demo record.');
-            err.code = out?.code;
-            if (out?.code === 'demo_limit_reached') {
-              promptCreateAccountModal();
-              err.handledModal = true;
-            }
-            throw err;
-          }
-          if (out?.revision) this.rev.demo = Number(out.revision);
-          this.syncError = null;
-        }
-        if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col, id: doc.id, mode: 'demo' });
-      } catch (e) {
-        const copy = { ...this.demoData[col] };
-        if (prev) copy[doc.id] = prev; else delete copy[doc.id];
-        this.demoData[col] = copy;
-        throw e;
+      if (consumesSlot) {
+        const createdKeys = Array.isArray(this.demoMeta?.createdKeys) ? [...this.demoMeta.createdKeys] : [];
+        const entryKey = `${col}:${clean.id}`;
+        if (!createdKeys.includes(entryKey)) createdKeys.push(entryKey);
+        this.demoMeta = {
+          limit: DEMO_MAX_ENTRIES,
+          used: createdKeys.length,
+          remaining: Math.max(0, DEMO_MAX_ENTRIES - createdKeys.length),
+          createdKeys,
+        };
       }
+      this.rev.demo = (Number(this.rev.demo) || 0) + 1;
+      this.syncError = null;
       window.LiveGardenUI?.updateInPlace?.();
       scheduleRender();
       return clean;
     }
 
-    if (!isAccountAppMode()) {
-      throw new Error('Sign in or enter Demo Mode first.');
+    if (!isAccountAppMode() || !AuthState.session?.access_token) {
+      throw new Error('Sign in with an authorized farm account first.');
     }
     const clean = JSON.parse(JSON.stringify({ ...doc, updatedAt: Date.now(), updatedBy: currentUser().name }));
     delete clean.demo;
@@ -716,34 +644,24 @@ const Store = {
       if (!this.canDeleteRecord(col, d)) {
         throw Object.assign(new Error('Pre-populated demo data cannot be deleted in Demo Mode.'), { code: 'demo_delete_forbidden' });
       }
-      const prev = this.demoData[col][id];
       const copy = { ...this.demoData[col] };
       delete copy[id];
       this.demoData[col] = copy;
-      try {
-        if (this.mode === 'backend') {
-          const res = await fetch('/api/demo/state', {
-            method: 'PUT',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ op: 'remove', col, id }),
-          });
-          const out = await res.json().catch(() => null);
-          if (out?.demoMeta) this.demoMeta = out.demoMeta;
-          if (!res.ok) throw new Error(out?.error || 'Could not remove demo record.');
-          if (out?.revision) this.rev.demo = Number(out.revision);
-        }
-        if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col, id, mode: 'demo' });
-      } catch (e) {
-        if (prev) this.demoData[col] = { ...this.demoData[col], [id]: prev };
-        throw e;
-      }
+      const entryKey = `${col}:${id}`;
+      const createdKeys = (Array.isArray(this.demoMeta?.createdKeys) ? this.demoMeta.createdKeys : []).filter(k => k !== entryKey);
+      this.demoMeta = {
+        limit: DEMO_MAX_ENTRIES,
+        used: createdKeys.length,
+        remaining: Math.max(0, DEMO_MAX_ENTRIES - createdKeys.length),
+        createdKeys,
+      };
+      this.rev.demo = (Number(this.rev.demo) || 0) + 1;
       window.LiveGardenUI?.updateInPlace?.();
       scheduleRender();
       return;
     }
 
-    if (!isAccountAppMode()) return;
+    if (!isAccountAppMode() || !AuthState.session?.access_token) return;
     const prev = this.accountData[col][id];
     const copy = { ...this.accountData[col] };
     delete copy[id];
@@ -771,7 +689,7 @@ const Store = {
     scheduleRender();
   },
   async ingestLiveTelemetry(ghId, metrics, meta = {}) {
-    if (!isAccountAppMode()) {
+    if (!isAccountAppMode() || !AuthState.session?.access_token) {
       throw new Error('Live sensor telemetry ingestion is only active in Real Account Mode.');
     }
     if (window.HydrobotData) {
@@ -800,37 +718,39 @@ const Store = {
     if (isDemoAppMode()) {
       const existingPts = window.HydrobotData ? window.HydrobotData.getLiveResourceSeries(365) : [];
       const exists = existingPts.some(p => p.date === payload.date);
-      if (op !== 'delete' && !exists && this.demoLimitReached()) {
-        promptCreateAccountModal();
-        throw Object.assign(new Error(`Demo limit reached (${DEMO_MAX_ENTRIES} entries). Create an account to add more.`), { code: 'demo_limit_reached', handledModal: true });
-      }
-      const res = await fetch('/api/demo/resources', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ op, ...payload }),
-      });
-      const out = await res.json().catch(() => null);
-      if (out?.demoMeta) this.demoMeta = out.demoMeta;
-      if (!res.ok) {
-        const err = new Error(out?.error || 'Could not save demo resource meter log.');
-        err.code = out?.code;
-        if (out?.code === 'demo_limit_reached') {
-          promptCreateAccountModal();
-          err.handledModal = true;
+      const entryKey = `resources:${payload.date}`;
+      const createdKeys = Array.isArray(this.demoMeta?.createdKeys) ? [...this.demoMeta.createdKeys] : [];
+      if (op === 'delete') {
+        window.HydrobotData?.removeResourcePoint?.(payload.date);
+        const nextKeys = createdKeys.filter(k => k !== entryKey);
+        this.demoMeta = {
+          limit: DEMO_MAX_ENTRIES,
+          used: nextKeys.length,
+          remaining: Math.max(0, DEMO_MAX_ENTRIES - nextKeys.length),
+          createdKeys: nextKeys,
+        };
+      } else {
+        if (!exists && !createdKeys.includes(entryKey)) {
+          if (this.demoLimitReached()) {
+            promptCreateAccountModal();
+            throw Object.assign(new Error(`Demo limit reached (${DEMO_MAX_ENTRIES} entries). Create an account to add more.`), { code: 'demo_limit_reached', handledModal: true });
+          }
+          createdKeys.push(entryKey);
+          this.demoMeta = {
+            limit: DEMO_MAX_ENTRIES,
+            used: createdKeys.length,
+            remaining: Math.max(0, DEMO_MAX_ENTRIES - createdKeys.length),
+            createdKeys,
+          };
         }
-        throw err;
+        window.HydrobotData?.upsertResourcePoint?.(payload);
       }
-      if (out?.revision) this.rev.demo = Number(out.revision);
-      if (window.HydrobotData) {
-        window.HydrobotData.setLiveResourceSeries(out.resourceSeries || []);
-      }
-      if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col: 'resources', id: payload.date, mode: 'demo' });
+      this.rev.demo = (Number(this.rev.demo) || 0) + 1;
       scheduleRender();
       return;
     }
 
-    if (!isAccountAppMode()) return;
+    if (!isAccountAppMode() || !AuthState.session?.access_token) return;
     if (window.HydrobotData) {
       if (op === 'delete') window.HydrobotData.removeResourcePoint(payload.date);
       else window.HydrobotData.upsertResourcePoint(payload);
@@ -870,7 +790,7 @@ function errText(e) {
 
 /* ================= State ================= */
 const ui = {
-  route: 'dashboard', role: 'Farm Owner', farm: 'riverside', trendRange: 30,
+  route: 'dashboard', role: 'Farm Worker', farm: '', trendRange: 30,
   ghMetric: 'temp', ghRange: '24h', plantF: { q: '', gh: '', stage: '' }, taskF: { q: '', gh: '', who: '', pri: '', status: 'Open', when: 'all' },
   invCat: 'All', invQ: '', showResolved: false, calMonth: new Date(TODAY.getFullYear(), TODAY.getMonth(), 1), saleF: '',
   nutGh: 'gh-d', chat: [], chatBusy: false, disease: null, sample: null, sampleImages: false, fcRange: 56,
@@ -878,13 +798,13 @@ const ui = {
 const AUTH_ROLE_MAP = { owner: 'Farm Owner', manager: 'Farm Manager', worker: 'Farm Worker' };
 function syncUiRoleFromAuth() {
   if (isAccountAppMode()) {
-    const mapped = AuthState.session ? (AUTH_ROLE_MAP[AuthState.role] || 'Farm Owner') : 'Farm Worker';
+    const mapped = AuthState.session ? (AUTH_ROLE_MAP[AuthState.role] || 'Farm Worker') : 'Farm Worker';
     if (ROLES[mapped]) ui.role = mapped;
   }
 }
 const currentUser = () => {
   if (isAccountAppMode() && AuthState.session && AuthState.user) {
-    const mappedRole = AUTH_ROLE_MAP[AuthState.role] || 'Farm Owner';
+    const mappedRole = AUTH_ROLE_MAP[AuthState.role] || 'Farm Worker';
     const name = AuthState.profile?.full_name || AuthState.user.user_metadata?.full_name || AuthState.profile?.email || AuthState.user.email || ROLES[mappedRole]?.name || 'User';
     return { name, role: mappedRole };
   }
@@ -1213,6 +1133,8 @@ async function loadRuntimeConfigAndInitSupabase() {
       const cfg = await res.json();
       const url = String(cfg?.supabaseUrl || '').trim();
       const key = String(cfg?.supabaseAnonKey || '').trim();
+      const vapidKey = String(cfg?.vapidPublicKey || window.VAPID_PUBLIC_KEY || '').trim();
+      if (vapidKey) window.VAPID_PUBLIC_KEY = vapidKey;
 
       if (
         window.supabase &&
@@ -1262,8 +1184,10 @@ const AuthState = {
   farms: [],
   farmMembers: [],
   equipmentCommands: [],
-  currentFarmId: 'riverside',
+  currentFarmId: '',
   role: 'worker', // least privilege until membership or demo resolves
+  farmLoadStatus: 'idle', // 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  farmLoadError: '',
   authView: 'welcome',
   loading: false,
   error: '',
@@ -1281,10 +1205,14 @@ function resetSensitiveStateOnSignOut(opts = {}) {
   AuthState.farms = [];
   AuthState.farmMembers = [];
   AuthState.equipmentCommands = [];
+  AuthState.currentFarmId = keepDemoMode ? 'riverside' : '';
+  AuthState.farmLoadStatus = 'idle';
+  AuthState.farmLoadError = '';
   if (!keepDemoMode) {
     AuthState.appMode = 'none';
     AuthState.role = 'worker';
-    ui.role = 'Farm Owner';
+    ui.role = 'Farm Worker';
+    ui.farm = '';
     try { sessionStorage.removeItem(DEMO_SESSION_FLAG); } catch {}
   }
   if (!preserveAuthView) {
@@ -1298,6 +1226,8 @@ function resetSensitiveStateOnSignOut(opts = {}) {
   ui.invCat = 'All';
   ui.invQ = '';
   ui.saleF = '';
+  Store.stopPolling();
+  Store.mode = 'idle';
   Store.resetCollections(Store.accountData);
   Store.rev.account = -1;
   window.SupabaseSync?.reset?.();
@@ -1565,9 +1495,13 @@ async function activateAccountSession() {
       ui.chat = [];
       ui.disease = null;
       ui.nutGh = '';
-      ui.farm = 'riverside';
+      ui.farm = '';
+      AuthState.currentFarmId = '';
+      AuthState.role = 'worker';
+      syncUiRoleFromAuth();
       window.HydrobotData?.setMode?.('live');
       await loadUserFarms();
+      window.HydrobotAlertsPush?.syncSubscriptionIfActive?.();
       if (isAccountAppMode() && Store.mode !== 'backend') {
         await Store.loadActiveMode();
       }
@@ -1635,6 +1569,8 @@ function checkDemoCreateAllowed() {
 
 async function loadUserFarms() {
   if (!sbClient || !AuthState.user) return;
+  AuthState.farmLoadStatus = 'loading';
+  AuthState.farmLoadError = '';
   try {
     const [, farmsRes, membersRes] = await Promise.all([
       loadUserProfile(),
@@ -1670,18 +1606,25 @@ async function loadUserFarms() {
       role: myRolesByFarm.get(f.id) || 'worker',
     }));
     if (AuthState.farms.length === 0) {
-      AuthState.farms = [{ farmId: 'riverside', name: 'My Farm', location: '', role: 'owner' }];
-      AuthState.currentFarmId = 'riverside';
-      AuthState.role = 'owner';
-      ui.role = 'Farm Owner';
-      ui.farm = 'riverside';
-    } else {
-      const selected = AuthState.farms.find(f => f.farmId === AuthState.currentFarmId) || AuthState.farms[0];
-      AuthState.currentFarmId = selected.farmId;
-      AuthState.role = selected.role || 'worker';
-      ui.farm = AuthState.currentFarmId;
+      AuthState.farms = [];
+      AuthState.currentFarmId = '';
+      AuthState.role = 'worker';
+      ui.farm = '';
       syncUiRoleFromAuth();
+      AuthState.farmLoadStatus = 'empty';
+      AuthState.farmLoadError = 'No farm workspace is assigned to your account yet.';
+      if (AuthState.authView === 'signin' || AuthState.authView === 'signup') {
+        AuthState.authView = 'welcome';
+      }
+      return;
     }
+    const selected = AuthState.farms.find(f => f.farmId === AuthState.currentFarmId) || AuthState.farms[0];
+    AuthState.currentFarmId = selected.farmId;
+    AuthState.role = selected.role || 'worker';
+    ui.farm = AuthState.currentFarmId;
+    syncUiRoleFromAuth();
+    AuthState.farmLoadStatus = 'ready';
+    AuthState.farmLoadError = '';
     if (AuthState.authView === 'create_farm' || AuthState.authView === 'signin' || AuthState.authView === 'signup') {
       AuthState.authView = 'welcome';
     }
@@ -1692,13 +1635,14 @@ async function loadUserFarms() {
     }
   } catch (e) {
     console.warn('Failed to load user farms from Supabase:', e);
-    AuthState.farms = [{ farmId: 'riverside', name: 'My Farm', location: '', role: 'owner' }];
-    AuthState.currentFarmId = 'riverside';
-    AuthState.role = 'owner';
-    ui.role = 'Farm Owner';
-    ui.farm = 'riverside';
-    AuthState.authView = 'welcome';
-    AuthState.error = e?.message || 'Unable to load your farm memberships from Supabase.';
+    AuthState.farms = [];
+    AuthState.currentFarmId = '';
+    AuthState.role = 'worker';
+    ui.farm = '';
+    syncUiRoleFromAuth();
+    AuthState.farmLoadStatus = 'error';
+    AuthState.farmLoadError = 'Unable to load your farm memberships from Supabase. Please retry or sign out.';
+    AuthState.error = AuthState.farmLoadError;
   }
 }
 
@@ -1726,7 +1670,7 @@ function renderWelcome() {
   return `
     <div class="hb-welcome">
       <div class="hb-bg" aria-hidden="true">
-        <img src="/assets/images/hero_hydrovest_farm_1794817767084.jpg" alt="" referrerpolicy="no-referrer" onerror="this.parentElement.classList.add('is-broken')">
+        <img src="/assets/images/hero_hydrovest_farm_1794817767084.jpg" alt="" referrerpolicy="no-referrer">
         <div class="hb-scrim"></div>
       </div>
 
@@ -2068,6 +2012,36 @@ function renderTop() {
   updateThemeUI();
 }
 
+function renderFarmRecoveryScreen() {
+  const isEmpty = AuthState.farmLoadStatus === 'empty' && !AuthState.farmLoadError.includes('Unable to load');
+  return `
+    <div class="auth-wrapper reveal-on-scroll" style="margin:32px auto">
+      <div class="auth-card" style="max-width:520px;margin:0 auto">
+        <h2>${isEmpty ? 'Set up your farm workspace' : 'Could not load your farm workspace'}</h2>
+        <p class="muted" style="margin-top:6px">${esc(AuthState.farmLoadError || 'No active farm membership could be verified for this account.')}</p>
+        ${AuthState.error && AuthState.error !== AuthState.farmLoadError ? `<div class="alert-box" style="margin-top:12px">${ic('alert')}<div>${esc(AuthState.error)}</div></div>` : ''}
+        ${isEmpty ? `
+          <form id="createFarmForm" style="margin-top:16px">
+            <div class="form-group">
+              <label for="cfName">Farm name</label>
+              <input type="text" id="cfName" class="form-control" required placeholder="My Hydroponic Farm">
+            </div>
+            <div class="form-group">
+              <label for="cfLoc">Location / Sector</label>
+              <input type="text" id="cfLoc" class="form-control" placeholder="Sector A">
+            </div>
+            <button type="submit" class="btn-primary" ${AuthState.loading ? 'disabled' : ''}>${AuthState.loading ? '<span class="spinner"></span> Creating farm…' : 'Create farm workspace'}</button>
+          </form>
+        ` : ''}
+        <div class="toolbar" style="margin-top:16px;justify-content:space-between">
+          <button type="button" class="btn primary" data-act="retry-load-farms">${ic('repeat')}Retry loading farm</button>
+          <button type="button" class="btn" data-act="auth-signout">Sign out</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function render() {
   const view = $('#view');
   const isSignedOut = AuthState.appMode === 'none' || (isAccountAppMode() && !AuthState.session) || AuthState.authView === 'reset' || AuthState.authView === 'verify';
@@ -2083,6 +2057,13 @@ function render() {
     if ($('.main')) $('.main').style.marginLeft = '0';
     view.style.marginInline = isLandingWelcome ? '' : 'auto';
     view.innerHTML = renderAuthScreen();
+    const heroImg = view.querySelector('.hb-bg img');
+    if (heroImg) {
+      heroImg.addEventListener('error', () => { heroImg.parentElement?.classList.add('is-broken'); });
+      if (heroImg.complete && heroImg.naturalWidth === 0) {
+        heroImg.parentElement?.classList.add('is-broken');
+      }
+    }
     initScrollAnimations();
     return;
   } else {
@@ -2090,6 +2071,21 @@ function render() {
     if ($('.topbar')) $('.topbar').style.display = 'flex';
     if ($('.main')) $('.main').style.marginLeft = '';
     view.style.marginInline = '';
+  }
+
+  if (isAccountAppMode() && AuthState.farmLoadStatus === 'loading') {
+    window.LiveGardenUI?.dispose();
+    renderNav(); renderTop();
+    view.innerHTML = loadingView();
+    return;
+  }
+
+  if (isAccountAppMode() && (!isUuid(AuthState.currentFarmId) || AuthState.farmLoadStatus === 'error' || AuthState.farmLoadStatus === 'empty')) {
+    window.LiveGardenUI?.dispose();
+    renderNav(); renderTop();
+    view.innerHTML = renderFarmRecoveryScreen();
+    initScrollAnimations();
+    return;
   }
 
   if (isAccountAppMode() && AuthState.role === 'worker' && ['finance', 'sales'].includes(ui.route)) {
@@ -2442,8 +2438,8 @@ function batchForm(id) {
       ${fld('Zone', `<select id="f-zone" name="zone">${zoneOpts(b.ghId)}</select>`, 'zone')}
       ${fld('Plant count', `<input id="f-plants" name="plants" type="number" min="1" step="1" inputmode="numeric" value="${esc(b.plants)}">`, 'plants')}
       ${fld('Growth stage', `<select id="f-stage" name="stage">${STAGES.map(s => `<option ${b.stage === s ? 'selected' : ''}>${s}</option>`).join('')}</select>`, 'stage')}
-      ${fld('Planting date', `<input id="f-planted" name="plantedOn" type="date" value="${b.plantedOn}">`, 'plantedOn')}
-      ${fld('Expected harvest', `<input id="f-exp" name="expectedHarvest" type="date" value="${b.expectedHarvest}">`, 'expectedHarvest', 'Suggested from the crop cycle when you change the planting date.')}
+      ${fld('Planting date', `<input id="f-planted" name="plantedOn" type="date" value="${esc(b.plantedOn)}">`, 'plantedOn')}
+      ${fld('Expected harvest', `<input id="f-exp" name="expectedHarvest" type="date" value="${esc(b.expectedHarvest)}">`, 'expectedHarvest', 'Suggested from the crop cycle when you change the planting date.')}
       ${fld('Estimated yield (kg)', `<input id="f-est" name="estKg" type="number" min="0" step="0.1" value="${esc(b.estKg)}">`, 'estKg', 'Suggested from plant count × typical yield per plant.')}
       ${fld('Health score (%)', `<input id="f-health" name="health" type="number" min="0" max="100" step="1" value="${esc(b.health)}">`, 'health')}
       <div class="full">${fld('Notes', `<textarea id="f-notes" name="notes">${esc(b.notes || '')}</textarea>`, 'notes')}</div></div>`,
@@ -2618,7 +2614,7 @@ function vGhDetail(id) {
       ? `<span class="tag">Last update ${new Date(meta.lastAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</span>`
       : '<span class="tag">Waiting for sensor data</span>';
   const histBody = live && !hist.length
-    ? empty('trend', 'No sensor history available yet', `Waiting for live ${s.label.toLowerCase()} readings or manual meter logs for ${g.name}.`)
+    ? empty('trend', 'No sensor history available yet', `Waiting for live ${s.label.toLowerCase()} readings or manual meter logs for ${esc(g.name)}.`)
     : `<div class="chart-box tall">${makeChart('cGh', { type: 'line', aria: `${s.label} over ${ui.ghRange}`, data: { labels: hist.map(p => fmtX(p.at)), datasets: [
       { label: s.label + (s.unit ? ` (${s.unit})` : ''), data: hist.map(p => p.v), borderColor: col('--accent'), backgroundColor: col('--accent') + '1f', fill: true, tension: .35, pointRadius: (c) => c.dataIndex === hist.length - 1 ? 4 : 0, borderWidth: 2 },
       { label: 'Target min', data: hist.map(() => t[s.k][0]), borderColor: col('--muted'), borderDash: [5, 5], pointRadius: 0, borderWidth: 1.2, fill: false },
@@ -2750,7 +2746,7 @@ function calendar() {
     const d = new Date(first.getTime() + i * DAY); d.setHours(0, 0, 0, 0); const k = iso(d);
     if (i >= 35 && d.getMonth() !== m.getMonth()) break;
     const evP = plan.filter(p => p.date === k), evH = hs.filter(h => h.date === k);
-    html += `<div class="day ${d.getMonth() !== m.getMonth() ? 'out' : ''} ${k === dOff(0) ? 'today' : ''}"><span class="dn">${d.getDate()}</span>${evP.map(p => `<button class="ev plan" data-act="batch" data-id="${esc(p.batch.id)}" title="${esc(cropDef(p.crop).label)}, ${p.kg} kg planned">${esc(p.crop)} ${p.kg}kg</button>`).join('')}${evH.map(h => `<button class="ev done" data-act="harvest-view" data-id="${esc(h.id)}" title="${esc(cropDef(h.crop).label)}, ${h.actualKg} kg harvested">✓ ${esc(h.crop)} ${h.actualKg}kg</button>`).join('')}</div>`;
+    html += `<div class="day ${d.getMonth() !== m.getMonth() ? 'out' : ''} ${k === dOff(0) ? 'today' : ''}"><span class="dn">${d.getDate()}</span>${evP.map(p => `<button class="ev plan" data-act="batch" data-id="${esc(p.batch.id)}" title="${esc(cropDef(p.crop).label)}, ${esc(p.kg)} kg planned">${esc(p.crop)} ${esc(p.kg)}kg</button>`).join('')}${evH.map(h => `<button class="ev done" data-act="harvest-view" data-id="${esc(h.id)}" title="${esc(cropDef(h.crop).label)}, ${esc(h.actualKg)} kg harvested">✓ ${esc(h.crop)} ${esc(h.actualKg)}kg</button>`).join('')}</div>`;
   }
   return `<div class="cal" aria-label="Harvest calendar">${html}</div>`;
 }
@@ -2778,9 +2774,9 @@ function harvestEditForm(id) {
       ${fld('Crop', `<select id="he-crop" name="crop">${cropEntries.map(([k, c]) => `<option value="${esc(k)}" ${h.crop === k ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}</select>`, 'crop')}
       ${fld('Greenhouse', `<select id="he-gh" name="ghId">${ghOpts.map(g => `<option value="${esc(g.id)}" ${h.ghId === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>`, 'ghId')}
       ${fld('Zone', `<input id="he-zone" name="zone" value="${esc(h.zone || '')}">`, 'zone')}
-      ${fld('Harvest date', `<input id="he-date" name="date" type="date" value="${h.date}" max="${dOff(0)}">`, 'date')}
-      ${fld('Estimated (kg)', `<input id="he-est" name="estKg" type="number" min="0" step="0.1" value="${h.estKg}">`, 'estKg')}
-      ${fld('Actual quantity (kg)', `<input id="he-kg" name="actualKg" type="number" min="0" step="0.1" value="${h.actualKg}">`, 'actualKg')}
+      ${fld('Harvest date', `<input id="he-date" name="date" type="date" value="${esc(h.date)}" max="${dOff(0)}">`, 'date')}
+      ${fld('Estimated (kg)', `<input id="he-est" name="estKg" type="number" min="0" step="0.1" value="${esc(h.estKg)}">`, 'estKg')}
+      ${fld('Actual quantity (kg)', `<input id="he-kg" name="actualKg" type="number" min="0" step="0.1" value="${esc(h.actualKg)}">`, 'actualKg')}
       ${fld('Quality grade', `<select id="he-grade" name="grade">${['A', 'B', 'C'].map(g => `<option value="${g}" ${h.grade === g ? 'selected' : ''}>Grade ${g}</option>`).join('')}</select>`, 'grade')}
       <div class="full">${fld('Notes', `<textarea id="he-notes" name="notes">${esc(h.notes || '')}</textarea>`, 'notes')}</div>
     </div>`,
@@ -3006,7 +3002,7 @@ function moveForm(itemId) {
   const items = inventory();
   openModal({
     title: 'Record stock movement', submitLabel: 'Save movement',
-    body: `<div class="form-grid"><div class="full">${fld('Item', `<select id="mv-item" name="itemId">${items.map(i => `<option value="${i.id}" ${i.id === itemId ? 'selected' : ''}>${esc(i.name)} (${num(i.qty)} ${esc(i.unit)})</option>`).join('')}</select>`, 'itemId')}</div>
+    body: `<div class="form-grid"><div class="full">${fld('Item', `<select id="mv-item" name="itemId">${items.map(i => `<option value="${esc(i.id)}" ${i.id === itemId ? 'selected' : ''}>${esc(i.name)} (${num(i.qty)} ${esc(i.unit)})</option>`).join('')}</select>`, 'itemId')}</div>
       ${fld('Movement', `<select id="mv-type" name="type"><option value="Out">Used / issued</option><option value="In">Received</option>${can('inventory') ? '<option value="Adjust">Stock count adjustment</option>' : ''}</select>`, 'type')}
       ${fld('Quantity', `<input id="mv-qty" name="qty" type="number" min="0" step="any" inputmode="decimal">`, 'qty', 'For an adjustment, enter the counted quantity.')}
       ${fld('Date', `<input id="mv-date" name="date" type="date" value="${dOff(0)}" max="${dOff(0)}">`, 'date')}
@@ -3031,9 +3027,18 @@ function vAlerts() {
   const devStrip = devs.length
     ? card('Connected hardware & pagers', `<div class="tbl-wrap"><table><thead><tr><th>Device</th><th>Type</th><th>Zone</th><th>Status</th><th>Last heartbeat</th></tr></thead><tbody>${devs.map(d => `<tr><td class="mono"><b>${esc(d.device_code)}</b></td><td>${esc(d.device_type)}</td><td>${esc((d._localGhId || d.zone_id) ? ghName(d._localGhId || d.zone_id) : 'All zones')}</td><td><span class="badge ${d.status === 'online' ? 'b-ok' : 'b-warn'}">${esc(d.status || 'offline')}</span></td><td class="small muted">${d.last_heartbeat_at ? fmtDT(d.last_heartbeat_at) : 'Never'}</td></tr>`).join('')}</tbody></table></div>`, { sub: 'Synced from Supabase devices' })
     : '';
-  return `${pageHead('Smart Alerts', 'Prioritized issues from sensors, crop observations, inventory and tasks. Critical first.', `${dataModeTag()}<label class="split" style="font-weight:600"><input type="checkbox" id="showResolved" ${ui.showResolved ? 'checked' : ''} style="width:18px;height:18px"> Show resolved</label>`)}
+  const soundPushOn = Boolean(window.HydrobotAlertsPush?.isEnabled?.());
+  const soundPushBtn = `<button type="button" id="alertAudioPushBtn" class="btn ${soundPushOn ? 'primary' : ''}" data-act="toggle-sound-push" aria-pressed="${soundPushOn ? 'true' : 'false'}">${ic('bell')}${soundPushOn ? 'Sound & Push Active' : 'Enable Sound & Push Alerts'}</button>`;
+  const pwaCanPrompt = Boolean(window.HydrobotAlertsPush?.canInstallPrompt?.());
+  const pwaIsIOS = Boolean(window.HydrobotAlertsPush?.isIOS?.() && !window.HydrobotAlertsPush?.isInstalled?.());
+  const installBtn = pwaCanPrompt
+    ? `<button type="button" id="pwaInstallBtn" class="btn" data-act="pwa-install">${ic('upload')}Install App</button>`
+    : pwaIsIOS
+      ? `<button type="button" id="pwaInstallBtn" class="btn" data-act="pwa-install">${ic('upload')}Install on iOS</button>`
+      : '';
+  return `${pageHead('Smart Alerts', 'Prioritized issues from sensors, crop observations, inventory and tasks. Critical first.', `${dataModeTag()}${soundPushBtn}${installBtn}<label class="split" style="font-weight:600"><input type="checkbox" id="showResolved" ${ui.showResolved ? 'checked' : ''} style="width:18px;height:18px"> Show resolved</label>`)}
   <div class="stats">${[['Critical', act.filter(a => a.sev === 'crit').length], ['Attention', act.filter(a => a.sev === 'warn').length], ['Acknowledged', act.filter(a => a.state === 'acknowledged').length], ['Resolved', all.filter(a => a.state === 'resolved').length]].map(([l, v]) => `<div class="pill-stat"><b>${v}</b><span>${l}</span></div>`).join('')}</div>
-  <div class="notice">${ic('info')}<div>${live ? 'Real Account active: sensor alerts trigger from connected sensors and manual meter logs checked against each greenhouse’s target ranges, and sync live with Supabase.' : 'Sensor alerts come from demo readings checked against each greenhouse\'s target ranges.'} Push notifications by SMS or email need a messaging integration that is not connected.</div></div>
+  <div class="notice">${ic('info')}<div>${live ? 'Real Account active: sensor alerts trigger from connected sensors and manual meter logs checked against each greenhouse’s target ranges, and sync live with Supabase.' : 'Sensor alerts come from demo readings checked against each greenhouse\'s target ranges.'} Enable <b>Sound &amp; Push Alerts</b> above for audible alarm chimes and native Android/desktop lock-screen push notifications.</div></div>
   ${devStrip}
   ${card('Alert feed', alertFeed(shown, true), { sub: `${shown.length} alerts` })}`;
 }
@@ -3076,7 +3081,7 @@ function vNutrition() {
   if (r?.res != null && r.res < 40) recs.push({ sev: 'crit', title: 'Refill the reservoir before adjusting', why: `Reservoir level is ${r.res}%. Small volumes swing in pH and EC quickly, so corrections made now will overshoot.`, how: 'Refill to at least 70%, let it mix, then measure pH and EC again before dosing.' });
   const adjBody = hasNut
     ? `<div style="display:grid;gap:10px">${recs.map(x => `<div class="alert ${x.sev === 'ok' ? '' : x.sev}" style="grid-template-columns:auto 1fr"><span class="sev-ico" style="${x.sev === 'ok' ? 'background:var(--ok-bg);color:var(--ok)' : ''}">${ic(x.sev === 'ok' ? 'check' : 'flask')}</span><div><b>${esc(x.title)}</b><p style="margin-top:4px"><b style="display:inline;color:var(--fg)">Why:</b> ${esc(x.why)}</p><p style="margin-top:4px"><b style="display:inline;color:var(--fg)">How:</b> ${esc(x.how)}</p></div></div>`).join('')}</div>`
-    : empty('flask', 'Waiting for pH & EC data', `No live sensor reading or manual meter log is available for ${g.name} yet.`, `<button class="btn primary" data-act="reading-new" data-id="${esc(id)}">${ic('edit')}Log manual reading</button>`);
+    : empty('flask', 'Waiting for pH & EC data', `No live sensor reading or manual meter log is available for ${esc(g.name)} yet.`, `<button class="btn primary" data-act="reading-new" data-id="${esc(id)}">${ic('edit')}Log manual reading</button>`);
   return `${pageHead('Crop Nutrition', 'Nutrient suggestions from crop stage and recorded pH and EC.', aiModeTag())}
   <div class="notice">${ic('info')}<div>These suggestions come from a <b>rule-based engine</b> using published hydroponic ranges${live ? ' and your live/manual readings' : ' on demo readings, not a connected AI service'}. Confirm with your agronomist before changing a recipe.</div></div>
   <div class="toolbar">${seg('nutGh', ghs.map(x => [x.id, esc(x.name)]), id, 'Greenhouse')}<button class="btn" data-act="reading-new" data-id="${esc(id)}">${ic('edit')}Log manual reading</button>${can('targets') ? `<button class="btn" data-act="gh-edit" data-id="${esc(id)}">${ic('edit')}Edit reservoir (${num(res)} L)</button>` : ''}</div>
@@ -3088,27 +3093,47 @@ function vNutrition() {
 }
 
 /* ================= AI: Disease Detection ================= */
+const DEMO_AI_LOCK_MSG = 'This feature is not available in Demo Mode. Sign in with an authorized farm account to use live AI diagnostics.';
+function isAiDiagnosticsLocked() {
+  return isDemoAppMode() || !isAccountAppMode() || !AuthState.session?.access_token;
+}
+function lockedAiBannerHtml() {
+  return `<div class="notice warn hb-locked-banner" role="status">
+    ${ic('alert')}
+    <div class="hb-locked-copy">
+      <b>Live AI diagnostics unavailable</b>
+      <p>${DEMO_AI_LOCK_MSG}</p>
+    </div>
+    <button type="button" class="btn sm primary" data-act="exit-to-auth" data-view="signin">Sign in</button>
+  </div>`;
+}
+
 function vDisease() {
+  const locked = isAiDiagnosticsLocked();
   const d = ui.disease;
   const batches = activeBatches();
   const hasImg = Boolean(safeImgSrc(d?.img));
   const isBusy = Boolean(d?.busy);
   return `${pageHead('Disease Detection', 'Upload or capture a plant photo for AI-powered visual symptom inspection and preliminary triage.', '<span class="tag live">' + ic('spark') + 'Vision AI</span>')}
+  ${locked ? lockedAiBannerHtml() : ''}
   <div class="notice warn">${ic('alert')}<div><b>Preliminary AI screening only.</b> Vision analysis highlights visual symptoms and candidate causes to guide scouting—it is not a confirmed agricultural or laboratory diagnosis.</div></div>
   <div class="grid g-2">
     ${card('Plant image', `
-      <div class="drop" id="dropZone">
+      <div class="drop${locked ? ' is-locked' : ''}" id="dropZone" ${locked ? 'aria-disabled="true"' : ''}>
         <span class="chip-ico">${ic('camera')}</span>
-        <b>${hasImg ? 'Replace plant photo' : 'Drop a leaf or plant photo here'}</b>
+        <b>${locked ? 'Photo upload locked in Demo Mode' : hasImg ? 'Replace plant photo' : 'Drop a leaf or plant photo here'}</b>
         <span class="small muted">JPEG, PNG, or WebP · leaves, herbs, crops, trees, or shrubs in clear daylight</span>
         <div class="toolbar" style="justify-content:center">
-          <label class="btn" for="dFile">${ic('upload')}Choose photo</label>
-          <label class="btn" for="dCamera">${ic('camera')}Capture photo</label>
+          ${locked
+            ? `<button type="button" class="btn" disabled>${ic('upload')}Choose photo</button>
+               <button type="button" class="btn" disabled>${ic('camera')}Capture photo</button>`
+            : `<label class="btn" for="dFile">${ic('upload')}Choose photo</label>
+               <label class="btn" for="dCamera">${ic('camera')}Capture photo</label>`}
         </div>
-        <input id="dFile" type="file" accept="image/jpeg,image/png,image/webp" class="sr">
-        <input id="dCamera" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" class="sr">
+        <input id="dFile" type="file" accept="image/jpeg,image/png,image/webp" class="sr" ${locked ? 'disabled' : ''}>
+        <input id="dCamera" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" class="sr" ${locked ? 'disabled' : ''}>
       </div>
-      ${hasImg ? `<div class="dd-preview-wrap">
+      ${hasImg && !locked ? `<div class="dd-preview-wrap">
         <img class="thumb dd-preview-img" src="${esc(safeImgSrc(d.img))}" alt="Uploaded plant specimen">
         <div class="dd-preview-meta">
           <span class="small muted">${esc(d.fileName || 'Uploaded image')}</span>
@@ -3116,33 +3141,35 @@ function vDisease() {
         </div>
       </div>` : ''}
       <div class="form-grid" style="margin-top:12px">
-        <div class="full">${fld('Crop batch (optional)', `<select id="dBatch">
+        <div class="full">${fld('Crop batch (optional)', `<select id="dBatch" ${locked || isBusy ? 'disabled' : ''}>
           <option value="" ${!d?.batchId ? 'selected' : ''}>General / non-batch plant (tree, shrub, herb, outdoor)</option>
           ${batches.map(b => { const g = ghById(b.ghId); return `<option value="${esc(b.id)}" ${d?.batchId === b.id ? 'selected' : ''}>${esc(b.id)} · ${esc(cropDef(b.crop).label)} · ${esc(g?.code || g?.name || b.ghId)}${esc(String(b.zone || '').slice(1))}</option>`; }).join('')}
         </select>`, 'dBatch')}</div>
-        <div class="full">${fld('Visual context notes (optional)', `<input id="dNotes" type="text" maxlength="220" value="${esc(d?.notes || '')}" placeholder="e.g. Yellowing on lower leaves for 3 days, outdoor basil" ${isBusy ? 'disabled' : ''}>`, 'dNotes')}</div>
+        <div class="full">${fld('Visual context notes (optional)', `<input id="dNotes" type="text" maxlength="220" value="${esc(d?.notes || '')}" placeholder="e.g. Yellowing on lower leaves for 3 days, outdoor basil" ${locked || isBusy ? 'disabled' : ''}>`, 'dNotes')}</div>
       </div>
       <div class="toolbar" style="margin-top:14px">
-        <button type="button" class="btn primary" data-act="disease-run" ${hasImg && !isBusy ? '' : 'disabled'}>
+        <button type="button" class="btn primary" data-act="disease-run" ${!locked && hasImg && !isBusy ? '' : 'disabled'}>
           ${isBusy ? '<span class="spinner"></span>Analyzing image…' : ic('spark') + (d?.result ? 'Re-analyze image' : 'Analyze plant image')}
         </button>
-        ${(hasImg || d?.result || d?.error) ? `<button type="button" class="btn" data-act="disease-reset" ${isBusy ? 'disabled' : ''}>Clear</button>` : ''}
+        ${!locked && (hasImg || d?.result || d?.error) ? `<button type="button" class="btn" data-act="disease-reset" ${isBusy ? 'disabled' : ''}>Clear</button>` : ''}
       </div>`)}
-    ${card('Assessment', d?.busy
-      ? `<div class="dd-loading" role="status" aria-live="polite">
-          <span class="spinner dd-spinner-lg"></span>
-          <b>Inspecting plant tissue with Vision AI…</b>
-          <span class="small muted">Examining lesions, discoloration, pest indicators, and foliage structure.</span>
-        </div>`
-      : d?.error
-        ? `<div class="notice crit">${ic('alert')}<div><b>Analysis unavailable:</b> ${esc(d.error)}</div></div>
-           <div class="toolbar" style="margin-top:12px">
-             ${hasImg ? `<button type="button" class="btn primary" data-act="disease-run">Try again</button>` : ''}
-             <button type="button" class="btn" data-act="disease-reset">Analyze another image</button>
-           </div>`
-        : d?.result
-          ? diseaseResult(d.result)
-          : empty('scan', 'No photo analyzed yet', 'Upload or capture a plant photo and click Analyze plant image to inspect symptoms and preliminary causes.'))}
+    ${card('Assessment', locked
+      ? empty('scan', 'AI Diagnostics Locked in Demo Mode', DEMO_AI_LOCK_MSG)
+      : d?.busy
+        ? `<div class="dd-loading" role="status" aria-live="polite">
+            <span class="spinner dd-spinner-lg"></span>
+            <b>Inspecting plant tissue with Vision AI…</b>
+            <span class="small muted">Examining lesions, discoloration, pest indicators, and foliage structure.</span>
+          </div>`
+        : d?.error
+          ? `<div class="notice crit">${ic('alert')}<div><b>Analysis unavailable:</b> ${esc(d.error)}</div></div>
+             <div class="toolbar" style="margin-top:12px">
+               ${hasImg ? `<button type="button" class="btn primary" data-act="disease-run">Try again</button>` : ''}
+               <button type="button" class="btn" data-act="disease-reset">Analyze another image</button>
+             </div>`
+          : d?.result
+            ? diseaseResult(d.result)
+            : empty('scan', 'No photo analyzed yet', 'Upload or capture a plant photo and click Analyze plant image to inspect symptoms and preliminary causes.'))}
   </div>`;
 }
 function diseaseResult(r) {
@@ -3235,6 +3262,10 @@ function diseaseResult(r) {
     </div>`;
 }
 async function analyzeDiseaseImage() {
+  if (isAiDiagnosticsLocked()) {
+    toast(DEMO_AI_LOCK_MSG, 'error');
+    return;
+  }
   const d = ui.disease;
   if (!d || !safeImgSrc(d.img)) return;
   d.busy = true;
@@ -3255,10 +3286,10 @@ async function analyzeDiseaseImage() {
       batchContext.notes = d.notes.trim();
     }
 
-    const headers = { 'Content-Type': 'application/json' };
-    if (isAccountAppMode() && AuthState.session?.access_token) {
-      headers.Authorization = `Bearer ${AuthState.session.access_token}`;
-    }
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${AuthState.session.access_token}`,
+    };
 
     const response = await fetch('/api/disease-analyze', {
       method: 'POST',
@@ -3284,6 +3315,10 @@ function resetDiseaseAnalysis() {
   render();
 }
 async function loadDiseaseFile(file) {
+  if (isAiDiagnosticsLocked()) {
+    toast(DEMO_AI_LOCK_MSG, 'error');
+    return;
+  }
   if (!file) return;
   try {
     validateImageUpload(file);
@@ -3310,6 +3345,7 @@ async function loadDiseaseFile(file) {
 
 /* ================= AI: Farm Assistant ================= */
 function vAssistant() {
+  const locked = isAiDiagnosticsLocked();
   const sugg = [
     'Which greenhouse needs attention right now?',
     'Which inventory items should I reorder?',
@@ -3319,13 +3355,13 @@ function vAssistant() {
     'What features does this platform have?'
   ];
   return `${pageHead('Farm Assistant', 'Your agriculture and farm operations assistant. Instant data retrieval for farm records, and AI intelligence for agricultural guidance and technology recommendations.')}
-  
+  ${locked ? lockedAiBannerHtml() : ''}
   ${card('Conversation', `<div class="chat" id="chatLog" aria-live="polite">${ui.chat.length ? ui.chat.map(m => {
     const safeSources = Array.isArray(m.sources) ? m.sources.map(s => ({ uri: safeHttpUrl(s?.uri), title: s?.title || s?.uri })).filter(s => s.uri) : [];
     return `<div class="msg ${m.role === 'user' ? 'user' : 'bot'}">${m.role === 'user' ? esc(m.text) : linkify(m.text)}${m.role !== 'user' ? `<span class="src">${m.src === 'gemini' ? '<span class="tag live">Gemini AI</span>' : m.src === 'direct' ? '<span class="tag live" style="background:var(--ok-bg);color:var(--ok)">Direct Data (Instant)</span>' : m.src === 'kb' ? '<span class="tag live" style="background:var(--ok-bg);color:var(--ok)">Knowledge Base (Instant)</span>' : m.src === 'claude' ? '<span class="tag live">Claude</span>' : m.src === 'error' ? '<span class="tag warn">API Error</span>' : m.src === 'pending' ? '<span class="tag">Thinking…</span>' : '<span class="tag sim">Simulated</span>'}</span>` : ''}${safeSources.length ? `<div class="sources small muted" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px"><span style="width:100%;font-weight:600">Web Sources:</span>${safeSources.map(s => `<a href="${esc(s.uri)}" target="_blank" rel="noopener noreferrer" class="tag sm" style="text-decoration:underline">${esc(s.title)}</a>`).join('')}</div>` : ''}</div>`;
-  }).join('') : empty('chat', 'Ask a question about your farm or agriculture', 'Try one of the suggestions below.')}</div>
-    <div class="assistant-prompts">${sugg.map(s => `<button class="btn sm wrap" data-act="ask" data-q="${esc(s)}">${esc(s)}</button>`).join('')}</div>
-    <form id="chatForm" class="toolbar" novalidate><label class="sr" for="chatIn">Your question</label><input id="chatIn" class="input grow" placeholder="e.g. Which supplies are low, or how does NFT hydroponics work?" autocomplete="off" ${ui.chatBusy ? 'disabled' : ''}><button class="btn primary" type="submit" ${ui.chatBusy ? 'disabled' : ''}>${ui.chatBusy ? '<span class="spinner"></span>' : ic('send')}Send</button>${ui.chat.length ? '<button class="btn" type="button" data-act="chat-clear">Clear</button>' : ''}</form>`)}`;
+  }).join('') : empty('chat', locked ? 'Farm Assistant locked in Demo Mode' : 'Ask a question about your farm or agriculture', locked ? DEMO_AI_LOCK_MSG : 'Try one of the suggestions below.')}</div>
+    <div class="assistant-prompts">${sugg.map(s => `<button type="button" class="btn sm wrap" data-act="ask" data-q="${esc(s)}" ${locked || ui.chatBusy ? 'disabled' : ''}>${esc(s)}</button>`).join('')}</div>
+    <form id="chatForm" class="toolbar" novalidate><label class="sr" for="chatIn">Your question</label><input id="chatIn" class="input grow" placeholder="${locked ? 'Sign in with an authorized farm account to use Farm Assistant' : 'e.g. Which supplies are low, or how does NFT hydroponics work?'}" autocomplete="off" ${locked || ui.chatBusy ? 'disabled' : ''}><button class="btn primary" type="submit" ${locked || ui.chatBusy ? 'disabled' : ''}>${ui.chatBusy ? '<span class="spinner"></span>' : ic('send')}Send</button>${ui.chat.length ? '<button class="btn" type="button" data-act="chat-clear">Clear</button>' : ''}</form>`)}`;
 }
 function recordLink(id) {
   if (/^B-\d+$/.test(id) && Store.get('batches', id)) return `<button class="tag" style="cursor:pointer" data-act="batch" data-id="${esc(id)}">${esc(id)}</button>`;
@@ -3647,6 +3683,10 @@ function classifyAndRetrieve(q) {
 }
 
 async function ask(q) {
+  if (isAiDiagnosticsLocked()) {
+    toast(DEMO_AI_LOCK_MSG, 'error');
+    return;
+  }
   q = q.trim(); if (!q || ui.chatBusy) return;
   ui.chat.push({ role: 'user', text: q });
 
@@ -3685,10 +3725,10 @@ async function ask(q) {
       .slice(-8)
       .filter(m => m && m.src !== 'pending' && m.src !== 'error' && typeof m.text === 'string' && m.text.trim())
       .map(m => ({ role: m.role === 'user' ? 'user' : 'model', text: m.text }));
-    const headers = { 'Content-Type': 'application/json' };
-    if (isAccountAppMode() && AuthState.session?.access_token) {
-      headers.Authorization = `Bearer ${AuthState.session.access_token}`;
-    }
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${AuthState.session.access_token}`,
+    };
     const response = await fetch('/api/farm-assistant', {
       method: 'POST',
       headers,
@@ -4194,6 +4234,11 @@ document.addEventListener('click', async e => {
   };
   switch (act) {
     case 'farm-edit': farmSettingsForm(); break;
+    case 'retry-load-farms': {
+      await loadUserFarms();
+      render();
+      break;
+    }
     case 'store-retry': {
       const ok = await Store.loadFromBackend();
       render();
@@ -4265,6 +4310,46 @@ document.addEventListener('click', async e => {
     case 'alert-ack': setAlert(id, 'acknowledged'); break;
     case 'alert-resolve': setAlert(id, 'resolved'); break;
     case 'alert-reopen': setAlert(id, 'new'); break;
+    case 'toggle-sound-push': {
+      const api = window.HydrobotAlertsPush;
+      if (!api) break;
+      try {
+        const res = await api.toggleSoundAndPush();
+        if (!res.enabled) {
+          toast('Sound & push alerts disabled.');
+        } else if (res.permission === 'denied') {
+          toast('Browser notifications are blocked, but audible alarm chimes are enabled.', 'warn');
+        } else if (res.pushResult?.savedRemote) {
+          toast('Sound & native push alerts enabled and synced to this device.');
+        } else if (res.pushResult?.reason === 'vapid_missing') {
+          toast('Audible alarm enabled. Add VAPID keys in environment settings for background web push.');
+        } else if (res.pushResult?.reason === 'not_signed_in_account') {
+          toast('Audible alarm & browser alerts enabled. Sign into a Real Account farm to register background push.');
+        } else {
+          toast('Sound & push alerts enabled.');
+        }
+        render();
+      } catch (err) {
+        toast(errText(err), 'error');
+      }
+      break;
+    }
+    case 'pwa-install': {
+      const api = window.HydrobotAlertsPush;
+      if (!api) break;
+      if (api.canInstallPrompt()) {
+        const accepted = await api.promptInstallApp();
+        if (accepted) toast('Hydrobot.Ai installed to your home screen.');
+      } else if (api.isIOS() && !api.isInstalled()) {
+        openModal({
+          title: 'Install Hydrobot.Ai on iOS',
+          submitLabel: null,
+          body: `<p>Install Hydrobot.Ai to your iPhone or iPad Home Screen for standalone view and push alerts (iOS 16.4+):</p><ol class="list-plain" style="margin-top:10px;display:grid;gap:8px"><li>1. Open this page in <b>Safari</b>.</li><li>2. Tap the <b>Share</b> button at the bottom toolbar.</li><li>3. Scroll down and tap <b>Add to Home Screen</b>, then tap <b>Add</b>.</li></ol>`,
+          footer: '<button type="button" class="btn primary" data-close>Got it</button>',
+        });
+      }
+      break;
+    }
     case 'command': commandConfirm(a.dataset.gh, id); break;
     case 'reading-new': if (checkDemoCreateAllowed()) readingForm(id); break;
     case 'reading-edit': readingForm(null, id); break;
@@ -4318,7 +4403,10 @@ document.addEventListener('click', async e => {
       if (!guardDemoDelete('orders', id)) break;
       confirmDelete(`order ${id}`, async () => { await Store.remove('orders', id); return `Order ${id} deleted.`; });
       break;
-    case 'farm-main': ui.farm = 'riverside'; render(); break;
+    case 'farm-main':
+      ui.farm = isAccountAppMode() ? (AuthState.currentFarmId || AuthState.farms[0]?.id || '') : 'riverside';
+      render();
+      break;
     // case 'farm-new': createFarmModal(); break;
   }
 });
@@ -4599,18 +4687,14 @@ document.addEventListener('submit', async e => {
     AuthState.loading = true;
     render();
     try {
-      if (sbClient) {
-        const { data, error } = await sbClient.rpc('create_farm', { p_name: name, p_location: location });
-        if (error) throw error;
-        const createdId = data?.id || data?.farm_id || (Array.isArray(data) ? data[0]?.id || data[0]?.farm_id : null);
-        if (createdId) AuthState.currentFarmId = createdId;
-        await loadUserFarms();
-      } else {
-        AuthState.farms = [{ farmId: 'riverside', name, location, role: 'owner' }];
-        AuthState.currentFarmId = 'riverside';
-        AuthState.role = 'owner';
-        AuthState.authView = 'welcome';
+      if (!sbClient) {
+        throw new Error('Authentication provider is unavailable.');
       }
+      const { data, error } = await sbClient.rpc('create_farm', { p_name: name, p_location: location });
+      if (error) throw error;
+      const createdId = data?.id || data?.farm_id || (Array.isArray(data) ? data[0]?.id || data[0]?.farm_id : null);
+      if (createdId) AuthState.currentFarmId = createdId;
+      await loadUserFarms();
       toast('Farm created successfully.');
     } catch (er) {
       AuthState.error = er?.message || 'Could not create farm. Please check your permissions and try again.';
@@ -4620,7 +4704,10 @@ document.addEventListener('submit', async e => {
     return;
   }
   if (f.id === 'modalForm') return submitModal(f);
-  if (f.id === 'chatForm') { const v = $('#chatIn').value; $('#chatIn').value = ''; return ask(v); }
+  if (f.id === 'chatForm') {
+    if (isAiDiagnosticsLocked()) { toast(DEMO_AI_LOCK_MSG, 'error'); return; }
+    const v = $('#chatIn').value; $('#chatIn').value = ''; return ask(v);
+  }
   if (f.id === 'targetsForm') {
     const gh = f.dataset.gh, ranges = {}, err = $('#targetsErr'); let bad = null;
     $$('[aria-invalid]', f).forEach(x => x.removeAttribute('aria-invalid'));
@@ -4681,7 +4768,7 @@ $('#profileBtn').addEventListener('click', e => { e.stopPropagation(); togglePop
 $('#mobileUtilBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePop($('#mobileUtilBtn'), $('#mobileUtilPop'), mobileUtilHtml); });
 $('#menuBtn').addEventListener('click', () => $('#sidebar').classList.contains('open') ? closeNav() : openNav());
 $('#overlay').addEventListener('click', closeNav);
-document.addEventListener('dragover', e => { const z = e.target.closest && e.target.closest('#dropZone'); if (z) { e.preventDefault(); z.classList.add('over'); } });
+document.addEventListener('dragover', e => { const z = e.target.closest && e.target.closest('#dropZone'); if (z && !z.classList.contains('is-locked') && !isAiDiagnosticsLocked()) { e.preventDefault(); z.classList.add('over'); } });
 document.addEventListener('dragleave', e => { const z = e.target.closest && e.target.closest('#dropZone'); if (z) z.classList.remove('over'); });
 document.addEventListener('drop', e => { const z = e.target.closest && e.target.closest('#dropZone'); if (z) { e.preventDefault(); z.classList.remove('over'); loadDiseaseFile(e.dataTransfer.files[0]); } });
 window.addEventListener('hashchange', route);

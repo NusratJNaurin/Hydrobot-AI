@@ -6,7 +6,16 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const { URL } = require('node:url');
 const { GoogleGenAI } = require('@google/genai');
+const {
+  httpError,
+  isLocalDevNoAuthAllowed,
+  getSupabaseConfig,
+  verifySupabaseBearerAuth,
+  verifySameOrigin,
+  createRateLimiter,
+} = require('./api/_auth');
 const diseaseAnalyzeHandler = require('./api/disease-analyze');
+const sendAlertPushHandler = require('./api/send-alert-push');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -14,30 +23,16 @@ const PUBLIC_REALPATH = fs.realpathSync(PUBLIC_DIR);
 const MAX_API_BODY_BYTES = 64 * 1024;
 const MAX_STATE_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_DISEASE_BODY_BYTES = 8 * 1024 * 1024;
-const RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const RATE_LIMIT_MAX_REQUESTS = 20;
-const DEMO_CREATE_WINDOW_MS = 10 * 60 * 1000;
-const DEMO_CREATE_MAX_SESSIONS = 40;
 const STATE_DATA_DIR = path.join(ROOT, 'data');
 const STATE_DATA_FILE = path.join(STATE_DATA_DIR, 'farm-state.json');
-const DEMO_STATE_FILE = path.join(STATE_DATA_DIR, 'demo-sessions.json');
-const DEMO_COOKIE_NAME = 'hb_demo';
-const DEMO_MAX_ENTRIES = 5;
-const MAX_STORED_DEMO_SESSIONS = 500;
-const EPHEMERAL_DEMO_SECRET = crypto.randomBytes(32);
 const ALLOWED_STATE_COLS = new Set([
   'farm', 'greenhouses', 'team', 'crops', 'batches', 'tasks', 'inventory',
   'movements', 'harvests', 'orders', 'expenses', 'targets', 'alerts', 'commands', 'readings'
 ]);
-const DEMO_ENTRY_COLS = new Set([
-  'greenhouses', 'team', 'crops', 'batches', 'tasks', 'inventory',
-  'movements', 'harvests', 'orders', 'expenses', 'readings'
-]);
 const VALID_TELEMETRY_KEYS = new Set(['temp', 'hum', 'co2', 'wt', 'ph', 'ec', 'res']);
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const rateBuckets = new Map();
-const stateRateBuckets = new Map();
-const demoSessionCreateBuckets = new Map();
+const apiRateLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 20, maxBuckets: 2000 });
+const stateRateLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 120, maxBuckets: 2000 });
 
 const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
@@ -53,11 +48,12 @@ const MIME_TYPES = {
 
 const CSP_HEADER = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh",
+  "script-src 'self' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' https://fonts.gstatic.com",
   "img-src 'self' data: blob: https:",
-  "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://esm.sh https://cdn.jsdelivr.net",
+  "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://cdn.jsdelivr.net",
+  "worker-src 'self'",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
@@ -76,20 +72,13 @@ function applySecurityHeaders(headers = {}) {
 
 function loadEnv() {
   const envFile = path.join(ROOT, '.env');
-  const exampleFile = path.join(ROOT, '.env.example');
-
-  const parseFile = (file) => {
-    if (!fs.existsSync(file)) return;
-    for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-      const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
-      if (match && !process.env[match[1]]) {
-        process.env[match[1]] = match[2].replace(/^(['"])(.*)\1$/, '$2');
-      }
+  if (!fs.existsSync(envFile)) return;
+  for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+    const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (match && !process.env[match[1]]) {
+      process.env[match[1]] = match[2].replace(/^(['"])(.*)\1$/, '$2');
     }
-  };
-
-  parseFile(envFile);
-  parseFile(exampleFile);
+  }
 }
 
 loadEnv();
@@ -112,7 +101,7 @@ function readBody(req, maxBytes = MAX_API_BODY_BYTES) {
     req.on('data', chunk => {
       size += chunk.length;
       if (size > maxBytes) {
-        reject(Object.assign(new Error('Request payload is too large.'), { status: 413, code: 'payload_too_large' }));
+        reject(httpError('Request payload is too large.', 413, 'payload_too_large'));
         req.destroy();
         return;
       }
@@ -122,46 +111,19 @@ function readBody(req, maxBytes = MAX_API_BODY_BYTES) {
       try {
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          reject(Object.assign(new Error('Request body must be a JSON object.'), { status: 400, code: 'bad_request' }));
+          reject(httpError('Request body must be a JSON object.', 400, 'bad_request'));
           return;
         }
         resolve(parsed);
       } catch {
-        reject(Object.assign(new Error('Request body must be valid JSON.'), { status: 400, code: 'bad_request' }));
+        reject(httpError('Request body must be valid JSON.', 400, 'bad_request'));
       }
     });
     req.on('error', reject);
   });
 }
 
-function getClientIp(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.socket?.remoteAddress || 'unknown';
-}
 
-function checkRateLimit(req, bucketMap = rateBuckets, maxReqs = RATE_LIMIT_MAX_REQUESTS) {
-  const now = Date.now();
-  const ip = getClientIp(req);
-  if (bucketMap.size > 2000) {
-    for (const [k, v] of bucketMap.entries()) {
-      if (now - v.windowStart > RATE_LIMIT_WINDOW_MS) bucketMap.delete(k);
-    }
-  }
-  let entry = bucketMap.get(ip);
-  if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
-    entry = { windowStart: now, count: 0 };
-    bucketMap.set(ip, entry);
-  }
-  entry.count += 1;
-  if (entry.count > maxReqs) {
-    const retryAfter = Math.max(1, Math.ceil((entry.windowStart + RATE_LIMIT_WINDOW_MS - now) / 1000));
-    return { allowed: false, retryAfter };
-  }
-  return { allowed: true };
-}
 
 function sanitizePlainValue(val, depth = 0) {
   if (depth > 8) return null;
@@ -255,7 +217,7 @@ function getScopeBucket(farmId, mode, authInfo = null) {
   const store = loadStateStore();
   const safeFarm = normalizeScopeFarmId(farmId);
   const safeMode = normalizeScopeMode(mode);
-  const userPrefix = authInfo?.enforced && authInfo?.userId ? `${String(authInfo.userId).slice(0, 64)}:` : '';
+  const userPrefix = authInfo?.userId ? `${String(authInfo.userId).slice(0, 64)}:` : 'local-dev:';
   const key = `${userPrefix}${safeFarm}:${safeMode}`;
   if (!store.scopes[key] || typeof store.scopes[key] !== 'object') {
     store.scopes[key] = createEmptyBucket();
@@ -271,322 +233,7 @@ function getScopeBucket(farmId, mode, authInfo = null) {
   return bucket;
 }
 
-/* ================= Isolated Demo Mode Sessions ================= */
-const DEMO_SEED_IDS = (() => {
-  let harvestCount = 0;
-  const plan = [[14, 0], [14, 3], [7, 6], [7, 9]];
-  for (const [every, offset] of plan) {
-    for (let d = -180 + offset; d <= -3; d += every) harvestCount += 1;
-  }
-  const harvests = new Set();
-  const orders = new Set();
-  for (let i = 0; i < harvestCount; i++) {
-    harvests.add(`H-${1001 + i}`);
-    orders.add(`SO-${2001 + i}`);
-  }
-  for (let i = 0; i < 5; i++) orders.add(`SO-${2101 + i}`);
-  const expenses = new Set();
-  for (let m = 5; m >= 0; m--) {
-    for (let ci = 0; ci < 6; ci++) expenses.add(`E-${m}-${ci}`);
-  }
-  const inventory = new Set();
-  for (let i = 1; i <= 12; i++) inventory.add(`I-${String(i).padStart(2, '0')}`);
 
-  return {
-    farm: new Set(['meta']),
-    greenhouses: new Set(['gh-a', 'gh-b', 'gh-c', 'gh-d']),
-    team: new Set(['p1', 'p2', 'p3', 'p4', 'p5']),
-    crops: new Set(['Lettuce', 'Tomato', 'Basil', 'Strawberry']),
-    batches: new Set(['B-101', 'B-102', 'B-103', 'B-201', 'B-202', 'B-301', 'B-302', 'B-401', 'B-402']),
-    tasks: new Set(['T-501', 'T-502', 'T-503', 'T-504', 'T-505', 'T-506', 'T-507', 'T-508', 'T-509']),
-    inventory,
-    movements: new Set(['M-01', 'M-02', 'M-03', 'M-04']),
-    harvests,
-    orders,
-    expenses,
-  };
-})();
-
-function isDemoSeedId(col, id) {
-  return Boolean(DEMO_SEED_IDS[col] && DEMO_SEED_IDS[col].has(String(id || '')));
-}
-
-function getDemoSessionSecret() {
-  loadEnv();
-  const envSecret = (process.env.DEMO_SESSION_SECRET || '').trim();
-  return envSecret ? Buffer.from(envSecret, 'utf8') : EPHEMERAL_DEMO_SECRET;
-}
-
-function signDemoSid(sid) {
-  const sig = crypto.createHmac('sha256', getDemoSessionSecret()).update(sid).digest('base64url');
-  return `${sid}.${sig}`;
-}
-
-function verifyDemoToken(rawToken) {
-  if (typeof rawToken !== 'string') return null;
-  const parts = rawToken.trim().split('.');
-  if (parts.length !== 2) return null;
-  const [sid, sig] = parts;
-  if (!/^[0-9a-f]{32}$/.test(sid) || !sig) return null;
-  const expected = crypto.createHmac('sha256', getDemoSessionSecret()).update(sid).digest('base64url');
-  const a = Buffer.from(sig, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length) return null;
-  return crypto.timingSafeEqual(a, b) ? sid : null;
-}
-
-function parseCookies(req) {
-  const out = {};
-  const raw = String(req.headers.cookie || '');
-  if (!raw) return out;
-  for (const part of raw.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    const k = part.slice(0, idx).trim();
-    const v = part.slice(idx + 1).trim();
-    try {
-      out[k] = decodeURIComponent(v);
-    } catch {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
-function buildDemoCookieHeader(req, sid) {
-  const token = signDemoSid(sid);
-  const isHttps = Boolean(req.socket?.encrypted) ||
-    String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
-  const attrs = [
-    `${DEMO_COOKIE_NAME}=${encodeURIComponent(token)}`,
-    'Path=/',
-    'HttpOnly',
-    'Max-Age=604800',
-  ];
-  if (isHttps) {
-    attrs.push('SameSite=None', 'Secure', 'Partitioned');
-  } else {
-    attrs.push('SameSite=Lax');
-  }
-  return attrs.join('; ');
-}
-
-let demoCache = null;
-function loadDemoStore() {
-  if (demoCache) return demoCache;
-  let parsed = { sessions: {} };
-  try {
-    if (fs.existsSync(DEMO_STATE_FILE)) {
-      const raw = fs.readFileSync(DEMO_STATE_FILE, 'utf8');
-      const data = JSON.parse(raw);
-      if (data && typeof data === 'object' && data.sessions && typeof data.sessions === 'object') {
-        parsed = { sessions: sanitizePlainValue(data.sessions, 0) || {} };
-      }
-    }
-  } catch (e) {
-    console.warn('[demo-sessions] Unable to read saved demo file, initializing fresh store:', e?.message || e);
-  }
-  demoCache = parsed;
-  return demoCache;
-}
-
-let demoWriteRunning = false;
-let demoWriteQueued = false;
-async function flushDemoStoreToDisk() {
-  if (demoWriteRunning) {
-    demoWriteQueued = true;
-    return;
-  }
-  demoWriteRunning = true;
-  try {
-    do {
-      demoWriteQueued = false;
-      const store = loadDemoStore();
-      const keys = Object.keys(store.sessions);
-      if (keys.length > MAX_STORED_DEMO_SESSIONS) {
-        keys
-          .sort((a, b) => (store.sessions[a]?.updatedAt || 0) - (store.sessions[b]?.updatedAt || 0))
-          .slice(0, keys.length - MAX_STORED_DEMO_SESSIONS)
-          .forEach(k => { delete store.sessions[k]; });
-      }
-      await fs.promises.mkdir(STATE_DATA_DIR, { recursive: true });
-      const tmpFile = path.join(STATE_DATA_DIR, `demo-sessions.${process.pid}.${Date.now()}.tmp`);
-      await fs.promises.writeFile(tmpFile, JSON.stringify(store), 'utf8');
-      await fs.promises.rename(tmpFile, DEMO_STATE_FILE);
-    } while (demoWriteQueued);
-  } catch (e) {
-    console.warn('[demo-sessions] Async save warning:', e?.message || e);
-  } finally {
-    demoWriteRunning = false;
-  }
-}
-
-function saveDemoStore() {
-  void flushDemoStoreToDisk();
-}
-
-function createEmptyDemoBucket() {
-  const base = createEmptyBucket();
-  return {
-    ...base,
-    createdKeys: [],
-    createdAt: Date.now(),
-  };
-}
-
-function ensureDemoBucketShape(bucket) {
-  if (!bucket.collections || typeof bucket.collections !== 'object') bucket.collections = {};
-  ALLOWED_STATE_COLS.forEach(c => {
-    if (!bucket.collections[c] || typeof bucket.collections[c] !== 'object') bucket.collections[c] = {};
-  });
-  if (!bucket.telemetry || typeof bucket.telemetry !== 'object') bucket.telemetry = {};
-  if (!bucket.telemetryHistory || typeof bucket.telemetryHistory !== 'object') bucket.telemetryHistory = {};
-  if (!Array.isArray(bucket.resourceSeries)) bucket.resourceSeries = [];
-  if (!Array.isArray(bucket.createdKeys)) bucket.createdKeys = [];
-  return bucket;
-}
-
-function getExistingDemoSession(req) {
-  const cookies = parseCookies(req);
-  const sid = verifyDemoToken(cookies[DEMO_COOKIE_NAME]);
-  if (!sid) return null;
-  const store = loadDemoStore();
-  const bucket = store.sessions[sid];
-  if (!bucket || typeof bucket !== 'object') return null;
-  return { sid, bucket: ensureDemoBucketShape(bucket) };
-}
-
-function getOrCreateDemoSession(req) {
-  const existing = getExistingDemoSession(req);
-  if (existing) return { ...existing, isNew: false };
-
-  const now = Date.now();
-  const ip = getClientIp(req);
-  let rlEntry = demoSessionCreateBuckets.get(ip);
-  if (!rlEntry || now - rlEntry.windowStart > DEMO_CREATE_WINDOW_MS) {
-    rlEntry = { windowStart: now, count: 0 };
-    demoSessionCreateBuckets.set(ip, rlEntry);
-  }
-  rlEntry.count += 1;
-  if (rlEntry.count > DEMO_CREATE_MAX_SESSIONS) {
-    const retryAfter = Math.max(1, Math.ceil((rlEntry.windowStart + DEMO_CREATE_WINDOW_MS - now) / 1000));
-    throw Object.assign(new Error('Too many demo sessions created from this network. Please wait a few minutes.'), {
-      status: 429,
-      code: 'rate_limited',
-      retryAfter,
-    });
-  }
-
-  const sid = crypto.randomBytes(16).toString('hex');
-  const store = loadDemoStore();
-  store.sessions[sid] = createEmptyDemoBucket();
-  saveDemoStore();
-  return { sid, bucket: store.sessions[sid], isNew: true };
-}
-
-function demoMetaPayload(bucket) {
-  const createdKeys = Array.isArray(bucket.createdKeys) ? bucket.createdKeys : [];
-  const used = createdKeys.length;
-  return {
-    limit: DEMO_MAX_ENTRIES,
-    used,
-    remaining: Math.max(0, DEMO_MAX_ENTRIES - used),
-    createdKeys,
-  };
-}
-
-function verifySameOrigin(req) {
-  const origin = req.headers.origin;
-  if (!origin) return true;
-  let originHost;
-  try {
-    originHost = new URL(origin).host.toLowerCase();
-  } catch {
-    return false;
-  }
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  if (!hostHeader) return false;
-  return originHost === hostHeader;
-}
-
-const TOKEN_VERIFY_CACHE_TTL_MS = 60 * 1000;
-const TOKEN_VERIFY_CACHE_MAX = 256;
-const tokenVerifyCache = new Map();
-
-function readJwtExpMs(token) {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return 0;
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-    return Number.isFinite(Number(payload?.exp)) ? Number(payload.exp) * 1000 : 0;
-  } catch {
-    return 0;
-  }
-}
-
-async function verifySupabaseAuthIfConfigured(req) {
-  loadEnv();
-  const sbUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
-  const sbAnon = (process.env.SUPABASE_ANON_KEY || '').trim();
-  if (!sbUrl || !sbAnon || sbUrl === 'https://your-project.supabase.co' || sbAnon === 'your-anon-key') {
-    return { enforced: false };
-  }
-  const auth = String(req.headers.authorization || '');
-  const match = auth.match(/^Bearer\s+([A-Za-z0-9._~+/-]+=*)$/i);
-  if (!match) {
-    throw Object.assign(new Error('Authentication required.'), { status: 401, code: 'unauthorized' });
-  }
-  const token = match[1];
-  const now = Date.now();
-  const cacheKey = crypto.createHash('sha256').update(token).digest('hex');
-  const cached = tokenVerifyCache.get(cacheKey);
-  if (cached && cached.expiresAt > now) {
-    return { enforced: true, userId: cached.userId };
-  }
-  if (cached) tokenVerifyCache.delete(cacheKey);
-
-  const resp = await fetch(`${sbUrl}/auth/v1/user`, {
-    method: 'GET',
-    headers: {
-      apikey: sbAnon,
-      Authorization: `Bearer ${token}`,
-    },
-  });
-  if (!resp.ok) {
-    throw Object.assign(new Error('Invalid or expired session.'), { status: 401, code: 'unauthorized' });
-  }
-  const user = await resp.json().catch(() => null);
-  if (!user || !user.id) {
-    throw Object.assign(new Error('Invalid user session.'), { status: 401, code: 'unauthorized' });
-  }
-
-  const jwtExpMs = readJwtExpMs(token);
-  const ttlUntil = now + TOKEN_VERIFY_CACHE_TTL_MS;
-  const expiresAt = jwtExpMs > now ? Math.min(ttlUntil, jwtExpMs) : ttlUntil;
-  if (expiresAt > now) {
-    if (tokenVerifyCache.size >= TOKEN_VERIFY_CACHE_MAX) {
-      const oldestKey = tokenVerifyCache.keys().next().value;
-      if (oldestKey) tokenVerifyCache.delete(oldestKey);
-    }
-    tokenVerifyCache.set(cacheKey, { userId: user.id, expiresAt });
-  }
-  return { enforced: true, userId: user.id };
-}
-
-async function verifyAccountOrDemoSession(req) {
-  const auth = String(req.headers.authorization || '');
-  if (auth.trim()) {
-    return verifySupabaseAuthIfConfigured(req);
-  }
-  const demo = getExistingDemoSession(req);
-  if (demo) {
-    return { enforced: true, isDemo: true, demoSid: demo.sid };
-  }
-  return verifySupabaseAuthIfConfigured(req);
-}
 
 function sanitizeHttpUrl(raw) {
   if (typeof raw !== 'string') return null;
@@ -608,6 +255,14 @@ function sanitizeFarmContext(raw) {
 }
 
 function parseGeminiError(error) {
+  if (error?.isHttpError) {
+    return {
+      message: error.message,
+      code: error.code || 'server_error',
+      status: Number(error.status) || 500,
+    };
+  }
+
   let rawMessage = error?.message || 'Assistant request failed.';
   let code = error?.code || 'provider_error';
   let status = Number(error?.status) || 500;
@@ -630,7 +285,7 @@ function parseGeminiError(error) {
     status === 403
   ) {
     return {
-      message: 'Assistant service authentication failed. Check GEMINI_API_KEY in Settings > Secrets.',
+      message: 'Assistant service authentication failed.',
       code: 'provider_auth_error',
       status: 502,
     };
@@ -645,16 +300,21 @@ function parseGeminiError(error) {
   }
 
   if (status >= 400 && status < 500) {
-    return { message: rawMessage, code, status };
+    console.error(`[farm-assistant] Upstream 4xx error (${status}):`, rawMessage);
+    return {
+      message: 'The farm assistant could not process this request. Please try again.',
+      code: 'provider_error',
+      status: 502,
+    };
   }
 
-  return { message: 'The farm assistant is temporarily unavailable. Please try again shortly.', code, status: status >= 500 ? status : 500 };
+  return { message: 'The farm assistant is temporarily unavailable. Please try again shortly.', code: 'provider_error', status: status >= 500 ? status : 500 };
 }
 
 async function answerFarmQuestion(body) {
   const question = typeof body.question === 'string' ? body.question.trim() : '';
-  if (!question) throw Object.assign(new Error('A question is required.'), { status: 400, code: 'bad_request' });
-  if (question.length > 2000) throw Object.assign(new Error('The question is too long.'), { status: 400, code: 'bad_request' });
+  if (!question) throw httpError('A question is required.', 400, 'bad_request');
+  if (question.length > 2000) throw httpError('The question is too long.', 400, 'bad_request');
 
   loadEnv();
   const apiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '')
@@ -662,7 +322,7 @@ async function answerFarmQuestion(body) {
     .replace(/^(['"])(.*)\1$/, '$2')
     .trim();
   if (!apiKey) {
-    throw Object.assign(new Error('Assistant service is not configured. Check GEMINI_API_KEY in Settings > Secrets.'), { status: 503, code: 'not_configured' });
+    throw httpError('Assistant service is not configured.', 503, 'not_configured');
   }
 
   const preferredModel = (process.env.GEMINI_MODEL || '').trim() || 'gemini-2.5-flash';
@@ -760,10 +420,10 @@ SITE FEATURES:
     } else {
       console.error('[farm-assistant] Gemini error:', lastError?.message || lastError);
     }
-    throw Object.assign(new Error(parsed.message), { status: parsed.status, code: parsed.code });
+    throw httpError(parsed.message, parsed.status, parsed.code);
   }
 
-  throw Object.assign(new Error('Assistant returned an empty response.'), { status: 502, code: 'empty_response' });
+  throw httpError('Assistant returned an empty response.', 502, 'empty_response');
 }
 
 function serveStatic(req, res, pathname) {
@@ -791,8 +451,21 @@ function serveStatic(req, res, pathname) {
     }
     fs.stat(real, (statErr, stats) => {
       if (statErr || !stats.isFile()) return sendJson(res, 404, { error: 'Not found.' });
+      const baseName = path.basename(real);
+      const ext = path.extname(real).toLowerCase();
+      const extra = {};
+      if (baseName === 'sw.js') {
+        extra['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+        extra['Service-Worker-Allowed'] = '/';
+      } else if (baseName === 'index.html') {
+        extra['Cache-Control'] = 'no-store';
+      }
+      const contentType = baseName === 'manifest.json'
+        ? 'application/manifest+json; charset=utf-8'
+        : (MIME_TYPES[ext] || 'application/octet-stream');
       res.writeHead(200, applySecurityHeaders({
-        'Content-Type': MIME_TYPES[path.extname(real).toLowerCase()] || 'application/octet-stream',
+        'Content-Type': contentType,
+        ...extra,
       }));
       fs.createReadStream(real).pipe(res);
     });
@@ -802,17 +475,16 @@ function serveStatic(req, res, pathname) {
 async function handleSignupCheck(body) {
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    throw Object.assign(new Error('Please enter a valid email address.'), { status: 400, code: 'invalid_email' });
+    throw httpError('Please enter a valid email address.', 400, 'invalid_email');
   }
 
   loadEnv();
-  const sbUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
-  const sbAnon = (process.env.SUPABASE_ANON_KEY || '').trim();
-  if (!sbUrl || !sbAnon || sbUrl === 'https://your-project.supabase.co' || sbAnon === 'your-anon-key') {
-    throw Object.assign(new Error('Registration is unavailable because Supabase authentication is not configured in this environment.'), {
-      status: 503,
-      code: 'supabase_not_configured',
-    });
+  const { configured, supabaseUrl: sbUrl, supabaseAnonKey: sbAnon } = getSupabaseConfig();
+  if (!configured) {
+    if (isLocalDevNoAuthAllowed()) {
+      return { allowed: true, supabaseConfigured: false };
+    }
+    throw httpError('Server Auth Misconfigured', 500, 'auth_misconfigured');
   }
 
   try {
@@ -823,14 +495,11 @@ async function handleSignupCheck(body) {
     if (resp.ok) {
       const settings = await resp.json().catch(() => null);
       if (settings && settings.disable_signup === true) {
-        throw Object.assign(new Error('Public sign-ups are currently disabled in the authentication provider.'), {
-          status: 403,
-          code: 'signup_disabled',
-        });
+        throw httpError('Public sign-ups are currently disabled in the authentication provider.', 403, 'signup_disabled');
       }
     }
   } catch (err) {
-    if (err?.status) throw err;
+    if (err?.isHttpError) throw err;
     console.warn('Unable to inspect Supabase auth settings:', err?.message || err);
   }
 
@@ -851,7 +520,7 @@ const server = http.createServer(async (req, res) => {
     if (!ctype.includes('application/json')) {
       return sendJson(res, 415, { error: 'Content-Type must be application/json.', code: 'unsupported_media_type' });
     }
-    const rl = checkRateLimit(req);
+    const rl = apiRateLimiter.check(req, 15);
     if (!rl.allowed) {
       return sendJson(res, 429, { error: 'Too many registration attempts. Please wait a moment before trying again.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
     }
@@ -863,7 +532,10 @@ const server = http.createServer(async (req, res) => {
     } catch (error) {
       const status = Number(error?.status) || 500;
       const code = error?.code || 'server_error';
-      const message = status >= 400 && status < 500 || status === 503
+      if (!error?.isHttpError) {
+        console.error('[auth-signup-check] Unexpected error:', error?.message || error);
+      }
+      const message = error?.isHttpError
         ? error.message
         : 'Unable to verify registration eligibility right now.';
       sendJson(res, status, { allowed: false, error: message, code });
@@ -879,13 +551,14 @@ const server = http.createServer(async (req, res) => {
     if (!ctype.includes('application/json')) {
       return sendJson(res, 415, { error: 'Content-Type must be application/json.', code: 'unsupported_media_type' });
     }
-    const rl = checkRateLimit(req);
+    const rl = apiRateLimiter.check(req);
     if (!rl.allowed) {
       return sendJson(res, 429, { error: 'Too many requests. Please wait a moment before trying again.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
     }
 
     try {
-      await verifyAccountOrDemoSession(req);
+      loadEnv();
+      await verifySupabaseBearerAuth(req);
       const body = await readBody(req);
       const data = await answerFarmQuestion(body);
       sendJson(res, 200, data);
@@ -904,14 +577,14 @@ const server = http.createServer(async (req, res) => {
     if (!ctype.includes('application/json')) {
       return sendJson(res, 415, { error: 'Content-Type must be application/json.', code: 'unsupported_media_type' });
     }
-    const rl = checkRateLimit(req);
+    const rl = apiRateLimiter.check(req, 15);
     if (!rl.allowed) {
       return sendJson(res, 429, { error: 'Too many image analysis requests. Please wait a moment before trying again.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
     }
 
     try {
-      await verifyAccountOrDemoSession(req);
       loadEnv();
+      await verifySupabaseBearerAuth(req);
       const body = await readBody(req, MAX_DISEASE_BODY_BYTES);
       const data = await diseaseAnalyzeHandler.analyzePlantDisease(body);
       sendJson(res, 200, data);
@@ -922,264 +595,22 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (url.pathname === '/api/demo/state') {
-    if (!verifySameOrigin(req)) {
-      return sendJson(res, 403, { error: 'Cross-origin requests are not allowed.', code: 'forbidden_origin' });
-    }
-    const maxReq = req.method === 'GET' ? 240 : 120;
-    const rl = checkRateLimit(req, stateRateBuckets, maxReq);
-    if (!rl.allowed) {
-      return sendJson(res, 429, { error: 'Too many demo sync requests. Please wait a moment.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
-    }
 
-    if (req.method === 'GET') {
-      try {
-        const { sid, bucket, isNew } = getOrCreateDemoSession(req);
-        const since = Number(url.searchParams.get('since') || -1);
-        const extraHeaders = isNew ? { 'Set-Cookie': buildDemoCookieHeader(req, sid) } : {};
-        if (!isNew && Number.isFinite(since) && since >= 0 && since === bucket.revision) {
-          return sendJson(res, 200, {
-            ok: true,
-            unchanged: true,
-            mode: 'demo',
-            revision: bucket.revision,
-            updatedAt: bucket.updatedAt,
-            demoMeta: demoMetaPayload(bucket),
-          }, extraHeaders);
-        }
-        return sendJson(res, 200, {
-          ok: true,
-          unchanged: false,
-          mode: 'demo',
-          revision: bucket.revision,
-          updatedAt: bucket.updatedAt,
-          collections: bucket.collections,
-          telemetry: bucket.telemetry,
-          telemetryHistory: bucket.telemetryHistory,
-          resourceSeries: bucket.resourceSeries,
-          demoMeta: demoMetaPayload(bucket),
-        }, extraHeaders);
-      } catch (error) {
-        const status = Number(error?.status) || 500;
-        const headers = error?.retryAfter ? { 'Retry-After': String(error.retryAfter) } : {};
-        return sendJson(res, status, { error: error?.message || 'Unable to initialize demo session.', code: error?.code || 'server_error' }, headers);
-      }
-    }
-
-    if (req.method === 'PUT' || req.method === 'POST') {
-      const ctype = String(req.headers['content-type'] || '').toLowerCase();
-      if (!ctype.includes('application/json')) {
-        return sendJson(res, 415, { error: 'Content-Type must be application/json.', code: 'unsupported_media_type' });
-      }
-      const session = getExistingDemoSession(req);
-      if (!session) {
-        return sendJson(res, 401, {
-          error: 'Active demo session is required. Reload Demo Mode to start a visitor session.',
-          code: 'demo_session_required',
-        });
-      }
-      const { bucket } = session;
-      try {
-        const body = await readBody(req, MAX_STATE_BODY_BYTES);
-        const op = String(body.op || 'put');
-        const nextCreated = [...bucket.createdKeys];
-        const pendingWrites = [];
-
-        const stagePut = (col, rawDoc) => {
-          if (!ALLOWED_STATE_COLS.has(col)) {
-            throw Object.assign(new Error('Invalid collection name.'), { status: 400, code: 'invalid_collection' });
-          }
-          const doc = sanitizePlainValue(rawDoc);
-          const docId = typeof doc?.id === 'string' ? doc.id.trim().slice(0, 80) : '';
-          if (!doc || !docId || UNSAFE_KEYS.has(docId)) {
-            throw Object.assign(new Error('Record must include a valid string id.'), { status: 400, code: 'invalid_record' });
-          }
-          if (doc._deleted) {
-            return stageRemove(col, docId);
-          }
-          if (col === 'farm' && docId !== 'meta') {
-            throw Object.assign(new Error('Only primary farm settings can be edited in Demo Mode.'), { status: 403, code: 'demo_forbidden' });
-          }
-          delete doc._deleted;
-          doc.id = docId;
-
-          const isSeed = isDemoSeedId(col, docId);
-          if (isSeed) {
-            doc.demo = true;
-          } else {
-            doc.demo = false;
-            const entryKey = `${col}:${docId}`;
-            const alreadyStored = Boolean(bucket.collections[col]?.[docId]);
-            if (DEMO_ENTRY_COLS.has(col) && !alreadyStored && !nextCreated.includes(entryKey)) {
-              if (nextCreated.length >= DEMO_MAX_ENTRIES) {
-                throw Object.assign(
-                  new Error(`Demo limit reached: you can add up to ${DEMO_MAX_ENTRIES} data entries in Demo Mode. Create an account for unlimited records.`),
-                  { status: 403, code: 'demo_limit_reached' }
-                );
-              }
-              nextCreated.push(entryKey);
-            }
-          }
-          pendingWrites.push({ type: 'put', col, id: docId, doc });
-        };
-
-        const stageRemove = (col, rawId) => {
-          const id = typeof rawId === 'string' ? rawId.trim().slice(0, 80) : '';
-          if (!ALLOWED_STATE_COLS.has(col) || !id || UNSAFE_KEYS.has(id)) {
-            throw Object.assign(new Error('Valid collection and record id are required.'), { status: 400, code: 'invalid_record' });
-          }
-          if (isDemoSeedId(col, id)) {
-            throw Object.assign(new Error('Pre-populated demo data cannot be deleted.'), {
-              status: 403,
-              code: 'demo_delete_forbidden',
-            });
-          }
-          pendingWrites.push({ type: 'remove', col, id });
-        };
-
-        if (op === 'put') {
-          stagePut(String(body.col || '').trim(), body.doc);
-        } else if (op === 'remove') {
-          stageRemove(String(body.col || '').trim(), body.id);
-        } else if (op === 'merge') {
-          const cols = body.collections && typeof body.collections === 'object' && !Array.isArray(body.collections) ? body.collections : null;
-          if (!cols) {
-            return sendJson(res, 400, { error: 'Collections object is required.', code: 'bad_request' });
-          }
-          for (const [col, recordsMap] of Object.entries(cols)) {
-            if (!ALLOWED_STATE_COLS.has(col) || !recordsMap || typeof recordsMap !== 'object' || Array.isArray(recordsMap)) continue;
-            for (const [recId, rec] of Object.entries(recordsMap)) {
-              if (UNSAFE_KEYS.has(recId) || !rec || typeof rec !== 'object') continue;
-              const safeId = String(rec.id || recId).trim().slice(0, 80);
-              if (rec._deleted) stageRemove(col, safeId);
-              else stagePut(col, { ...rec, id: safeId });
-            }
-          }
-        } else {
-          return sendJson(res, 400, { error: 'Unsupported state operation.', code: 'bad_request' });
-        }
-
-        let finalCreated = nextCreated;
-        for (const w of pendingWrites) {
-          if (w.type === 'put') {
-            bucket.collections[w.col][w.id] = w.doc;
-          } else if (w.type === 'remove') {
-            delete bucket.collections[w.col][w.id];
-            const entryKey = `${w.col}:${w.id}`;
-            finalCreated = finalCreated.filter(k => k !== entryKey);
-          }
-        }
-        bucket.createdKeys = finalCreated;
-        bucket.revision += 1;
-        bucket.updatedAt = Date.now();
-        saveDemoStore();
-        return sendJson(res, 200, {
-          ok: true,
-          mode: 'demo',
-          revision: bucket.revision,
-          updatedAt: bucket.updatedAt,
-          demoMeta: demoMetaPayload(bucket),
-        });
-      } catch (error) {
-        const status = Number(error?.status) || 500;
-        return sendJson(res, status, {
-          error: error?.message || 'Unable to save demo state.',
-          code: error?.code || 'server_error',
-          demoMeta: demoMetaPayload(bucket),
-        });
-      }
-    }
-
-    return sendJson(res, 405, { error: 'Method not allowed.' });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/demo/resources') {
-    if (!verifySameOrigin(req)) {
-      return sendJson(res, 403, { error: 'Cross-origin requests are not allowed.', code: 'forbidden_origin' });
-    }
-    const ctype = String(req.headers['content-type'] || '').toLowerCase();
-    if (!ctype.includes('application/json')) {
-      return sendJson(res, 415, { error: 'Content-Type must be application/json.', code: 'unsupported_media_type' });
-    }
-    const rl = checkRateLimit(req, stateRateBuckets, 120);
-    if (!rl.allowed) {
-      return sendJson(res, 429, { error: 'Too many resource updates.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
-    }
-    const session = getExistingDemoSession(req);
-    if (!session) {
-      return sendJson(res, 401, {
-        error: 'Active demo session is required. Reload Demo Mode to start a visitor session.',
-        code: 'demo_session_required',
-      });
-    }
-    const { bucket } = session;
-    try {
-      const body = await readBody(req, MAX_API_BODY_BYTES);
-      const op = String(body.op || 'upsert');
-      const date = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date.trim()) ? body.date.trim() : '';
-      if (!date) {
-        return sendJson(res, 400, { error: 'Valid YYYY-MM-DD date is required.', code: 'invalid_date' });
-      }
-      if (op === 'delete') {
-        bucket.resourceSeries = bucket.resourceSeries.filter(p => p.date !== date);
-        const entryKey = `resources:${date}`;
-        bucket.createdKeys = bucket.createdKeys.filter(k => k !== entryKey);
-      } else {
-        const water = Number(body.water);
-        const energy = Number(body.energy);
-        if (!Number.isFinite(water) || water < 0 || !Number.isFinite(energy) || energy < 0) {
-          return sendJson(res, 400, { error: 'Water and energy must be numbers 0 or greater.', code: 'bad_request' });
-        }
-        const entryKey = `resources:${date}`;
-        const exists = bucket.resourceSeries.some(p => p.date === date);
-        if (!exists && !bucket.createdKeys.includes(entryKey)) {
-          if (bucket.createdKeys.length >= DEMO_MAX_ENTRIES) {
-            return sendJson(res, 403, {
-              error: `Demo limit reached: you can add up to ${DEMO_MAX_ENTRIES} data entries in Demo Mode. Create an account for unlimited records.`,
-              code: 'demo_limit_reached',
-              demoMeta: demoMetaPayload(bucket),
-            });
-          }
-          bucket.createdKeys.push(entryKey);
-        }
-        const source = typeof body.source === 'string' && body.source.trim() ? body.source.trim().slice(0, 40) : 'manual';
-        const nextPt = { date, water: +water.toFixed(1), energy: +energy.toFixed(1), source };
-        const idx = bucket.resourceSeries.findIndex(p => p.date === date);
-        if (idx >= 0) bucket.resourceSeries[idx] = nextPt;
-        else bucket.resourceSeries.push(nextPt);
-        bucket.resourceSeries.sort((a, b) => a.date.localeCompare(b.date));
-        if (bucket.resourceSeries.length > 365) bucket.resourceSeries = bucket.resourceSeries.slice(-365);
-      }
-      bucket.revision += 1;
-      bucket.updatedAt = Date.now();
-      saveDemoStore();
-      return sendJson(res, 200, {
-        ok: true,
-        mode: 'demo',
-        revision: bucket.revision,
-        updatedAt: bucket.updatedAt,
-        resourceSeries: bucket.resourceSeries,
-        demoMeta: demoMetaPayload(bucket),
-      });
-    } catch (error) {
-      const status = Number(error?.status) || 500;
-      return sendJson(res, status, { error: error?.message || 'Unable to save demo resource usage.', code: error?.code || 'server_error' });
-    }
-  }
 
   if (url.pathname === '/api/farm-state') {
     if (!verifySameOrigin(req)) {
       return sendJson(res, 403, { error: 'Cross-origin requests are not allowed.', code: 'forbidden_origin' });
     }
     const maxReq = req.method === 'GET' ? 240 : 120;
-    const rl = checkRateLimit(req, stateRateBuckets, maxReq);
+    const rl = stateRateLimiter.check(req, maxReq);
     if (!rl.allowed) {
       return sendJson(res, 429, { error: 'Too many sync requests. Please wait a moment.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
     }
 
     if (req.method === 'GET') {
       try {
-        const authInfo = await verifySupabaseAuthIfConfigured(req);
+        loadEnv();
+        const authInfo = await verifySupabaseBearerAuth(req);
         const mode = 'live';
         const farmId = normalizeScopeFarmId(url.searchParams.get('farmId'));
         const since = Number(url.searchParams.get('since') || -1);
@@ -1211,7 +642,8 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 415, { error: 'Content-Type must be application/json.', code: 'unsupported_media_type' });
       }
       try {
-        const authInfo = await verifySupabaseAuthIfConfigured(req);
+        loadEnv();
+        const authInfo = await verifySupabaseBearerAuth(req);
         const body = await readBody(req, MAX_STATE_BODY_BYTES);
         const mode = 'live';
         const farmId = normalizeScopeFarmId(body.farmId);
@@ -1288,12 +720,13 @@ const server = http.createServer(async (req, res) => {
     if (!ctype.includes('application/json')) {
       return sendJson(res, 415, { error: 'Content-Type must be application/json.', code: 'unsupported_media_type' });
     }
-    const rl = checkRateLimit(req, stateRateBuckets, 120);
+    const rl = stateRateLimiter.check(req, 120);
     if (!rl.allowed) {
       return sendJson(res, 429, { error: 'Too many telemetry updates.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
     }
     try {
-      const authInfo = await verifySupabaseAuthIfConfigured(req);
+      loadEnv();
+      const authInfo = await verifySupabaseBearerAuth(req);
       const body = await readBody(req, MAX_API_BODY_BYTES);
       const farmId = normalizeScopeFarmId(body.farmId);
       const ghId = typeof body.ghId === 'string' ? body.ghId.trim().slice(0, 64) : '';
@@ -1350,12 +783,13 @@ const server = http.createServer(async (req, res) => {
     if (!ctype.includes('application/json')) {
       return sendJson(res, 415, { error: 'Content-Type must be application/json.', code: 'unsupported_media_type' });
     }
-    const rl = checkRateLimit(req, stateRateBuckets, 120);
+    const rl = stateRateLimiter.check(req, 120);
     if (!rl.allowed) {
       return sendJson(res, 429, { error: 'Too many resource updates.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
     }
     try {
-      const authInfo = await verifySupabaseAuthIfConfigured(req);
+      loadEnv();
+      const authInfo = await verifySupabaseBearerAuth(req);
       const body = await readBody(req, MAX_API_BODY_BYTES);
       const farmId = normalizeScopeFarmId(body.farmId);
       const op = String(body.op || 'upsert');
@@ -1390,13 +824,30 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (url.pathname === '/api/send-alert-push') {
+    if (req.method !== 'POST') {
+      return sendJson(res, 405, { error: 'Method not allowed.' });
+    }
+    if (!verifySameOrigin(req)) {
+      return sendJson(res, 403, { error: 'Cross-origin requests are not allowed.', code: 'forbidden_origin' });
+    }
+    const rl = apiRateLimiter.check(req, 30);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: 'Too many requests.', code: 'rate_limited' }, { 'Retry-After': String(rl.retryAfter) });
+    }
+    loadEnv();
+    return sendAlertPushHandler(req, res);
+  }
+
   if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/api/config') {
     loadEnv();
     const sbUrl = (process.env.SUPABASE_URL || '').trim();
     const sbAnon = (process.env.SUPABASE_ANON_KEY || '').trim();
+    const vapidPublicKey = (process.env.VAPID_PUBLIC_KEY || '').trim();
     sendJson(res, 200, {
       supabaseUrl: sbUrl,
       supabaseAnonKey: sbAnon,
+      vapidPublicKey,
     });
     return;
   }
@@ -1405,8 +856,9 @@ const server = http.createServer(async (req, res) => {
     loadEnv();
     const sbUrl = (process.env.SUPABASE_URL || '').trim();
     const sbAnon = (process.env.SUPABASE_ANON_KEY || '').trim();
+    const vapidPublicKey = (process.env.VAPID_PUBLIC_KEY || '').trim();
     if (sbUrl && sbAnon) {
-      const js = `window.SUPABASE_URL = ${JSON.stringify(sbUrl)};\nwindow.SUPABASE_ANON_KEY = ${JSON.stringify(sbAnon)};\n`;
+      const js = `window.SUPABASE_URL = ${JSON.stringify(sbUrl)};\nwindow.SUPABASE_ANON_KEY = ${JSON.stringify(sbAnon)};\nwindow.VAPID_PUBLIC_KEY = ${JSON.stringify(vapidPublicKey)};\n`;
       res.writeHead(200, applySecurityHeaders({
         'Content-Type': 'text/javascript; charset=utf-8',
         'Content-Length': Buffer.byteLength(js),
@@ -1415,6 +867,10 @@ const server = http.createServer(async (req, res) => {
       res.end(req.method === 'HEAD' ? undefined : js);
       return;
     }
+  }
+
+  if (url.pathname.startsWith('/api/')) {
+    return sendJson(res, 404, { error: 'API endpoint not found.', code: 'not_found' });
   }
 
   if (req.method === 'GET') return serveStatic(req, res, url.pathname);

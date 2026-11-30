@@ -1002,7 +1002,14 @@
         .channel(`hb-sync-${targetFarm}`)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'zones', filter: `farm_id=eq.${targetFarm}` }, schedulePull)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'sensor_readings', filter: `farm_id=eq.${targetFarm}` }, schedulePull)
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'alerts', filter: `farm_id=eq.${targetFarm}` }, schedulePull)
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'alerts', filter: `farm_id=eq.${targetFarm}` }, payload => {
+          if (payload && payload.new) {
+            global.HydrobotAlertsPush?.handleIncomingAlert?.(payload.new);
+          }
+          schedulePull();
+        })
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'alerts', filter: `farm_id=eq.${targetFarm}` }, schedulePull)
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'alerts', filter: `farm_id=eq.${targetFarm}` }, schedulePull)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'devices', filter: `farm_id=eq.${targetFarm}` }, schedulePull)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'crop_batches', filter: `farm_id=eq.${targetFarm}` }, schedulePull)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'farmer_tasks', filter: `farm_id=eq.${targetFarm}` }, schedulePull)

@@ -1,83 +1,11 @@
 'use strict';
 
 const { GoogleGenAI } = require('@google/genai');
+const { httpError, verifySupabaseBearerAuth, verifySameOrigin, createRateLimiter } = require('./_auth');
 
-const RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const RATE_LIMIT_MAX_REQUESTS = 20;
-const rateBuckets = new Map();
+const rateLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 20, maxBuckets: 2000 });
 
-function httpError(message, status, code) {
-  const err = new Error(message);
-  err.status = status;
-  err.code = code;
-  return err;
-}
 
-function getClientIp(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress || 'unknown';
-}
-
-function checkRateLimit(req) {
-  const now = Date.now();
-  const ip = getClientIp(req);
-  if (rateBuckets.size > 2000) {
-    for (const [k, v] of rateBuckets.entries()) {
-      if (now - v.windowStart > RATE_LIMIT_WINDOW_MS) rateBuckets.delete(k);
-    }
-  }
-  let entry = rateBuckets.get(ip);
-  if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
-    entry = { windowStart: now, count: 0 };
-    rateBuckets.set(ip, entry);
-  }
-  entry.count += 1;
-  if (entry.count > RATE_LIMIT_MAX_REQUESTS) {
-    return { allowed: false, retryAfter: Math.max(1, Math.ceil((entry.windowStart + RATE_LIMIT_WINDOW_MS - now) / 1000)) };
-  }
-  return { allowed: true };
-}
-
-function verifySameOrigin(req) {
-  const origin = req.headers.origin;
-  if (!origin) return true;
-  let originHost;
-  try {
-    originHost = new URL(origin).host.toLowerCase();
-  } catch {
-    return false;
-  }
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  if (!hostHeader) return false;
-  return originHost === hostHeader;
-}
-
-async function verifySupabaseAuthIfConfigured(req) {
-  const sbUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
-  const sbAnon = (process.env.SUPABASE_ANON_KEY || '').trim();
-  if (!sbUrl || !sbAnon || sbUrl === 'https://your-project.supabase.co' || sbAnon === 'your-anon-key') {
-    return { enforced: false };
-  }
-  const auth = String(req.headers.authorization || '');
-  const match = auth.match(/^Bearer\s+([A-Za-z0-9._~+/-]+=*)$/i);
-  if (!match) throw httpError('Authentication required.', 401, 'unauthorized');
-
-  const resp = await fetch(`${sbUrl}/auth/v1/user`, {
-    method: 'GET',
-    headers: {
-      apikey: sbAnon,
-      Authorization: `Bearer ${match[1]}`,
-    },
-  });
-  if (!resp.ok) throw httpError('Invalid or expired session.', 401, 'unauthorized');
-  const user = await resp.json().catch(() => null);
-  if (!user || !user.id) throw httpError('Invalid user session.', 401, 'unauthorized');
-  return { enforced: true, userId: user.id };
-}
 
 function sanitizeHttpUrl(raw) {
   if (typeof raw !== 'string') return null;
@@ -99,6 +27,13 @@ function sanitizeFarmContext(raw) {
 }
 
 function parseGeminiError(error) {
+  if (error?.isHttpError) {
+    return {
+      message: error.message,
+      code: error.code || 'server_error',
+      status: Number(error.status) || 500,
+    };
+  }
   const rawMessage = error?.message || 'Assistant request failed.';
   let code = error?.code || 'provider_error';
   let status = Number(error?.status) || 500;
@@ -121,7 +56,7 @@ function parseGeminiError(error) {
     status === 403
   ) {
     return {
-      message: 'Assistant service authentication failed. Check GEMINI_API_KEY in Settings > Secrets.',
+      message: 'Assistant service authentication failed.',
       code: 'provider_auth_error',
       status: 502,
     };
@@ -136,10 +71,15 @@ function parseGeminiError(error) {
   }
 
   if (status >= 400 && status < 500) {
-    return { message: rawMessage, code, status };
+    console.error(`[farm-assistant] Upstream 4xx error (${status}):`, rawMessage);
+    return {
+      message: 'The farm assistant could not process this request. Please try again.',
+      code: 'provider_error',
+      status: 502,
+    };
   }
 
-  return { message: 'The farm assistant is temporarily unavailable. Please try again shortly.', code, status: status >= 500 ? status : 500 };
+  return { message: 'The farm assistant is temporarily unavailable. Please try again shortly.', code: 'provider_error', status: status >= 500 ? status : 500 };
 }
 
 async function answerFarmQuestion(body) {
@@ -152,7 +92,7 @@ async function answerFarmQuestion(body) {
     .replace(/^(['"])(.*)\1$/, '$2')
     .trim();
   if (!apiKey) {
-    throw httpError('Assistant service is not configured. Check GEMINI_API_KEY in Settings > Secrets.', 503, 'not_configured');
+    throw httpError('Assistant service is not configured.', 503, 'not_configured');
   }
 
   const preferredModel = (process.env.GEMINI_MODEL || '').trim() || 'gemini-2.5-flash';
@@ -269,7 +209,7 @@ module.exports = async function handler(req, res) {
     return;
   }
 
-  const rl = checkRateLimit(req);
+  const rl = rateLimiter.check(req);
   if (!rl.allowed) {
     res.setHeader('Retry-After', String(rl.retryAfter));
     res.status(429).json({ error: 'Too many requests. Please wait a moment before trying again.', code: 'rate_limited' });
@@ -277,7 +217,7 @@ module.exports = async function handler(req, res) {
   }
 
   try {
-    await verifySupabaseAuthIfConfigured(req);
+    await verifySupabaseBearerAuth(req);
 
     let body = req.body;
     if (typeof body === 'string') {

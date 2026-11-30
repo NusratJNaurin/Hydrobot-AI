@@ -1,7 +1,7 @@
-import * as THREE from 'https://esm.sh/three@0.169.0';
-import { OrbitControls } from 'https://esm.sh/three@0.169.0/examples/jsm/controls/OrbitControls.js';
-import { RoomEnvironment } from 'https://esm.sh/three@0.169.0/examples/jsm/environments/RoomEnvironment.js';
-import { mergeGeometries } from 'https://esm.sh/three@0.169.0/examples/jsm/utils/BufferGeometryUtils.js';
+import * as THREE from '/vendor/three/three.module.min.js';
+import { OrbitControls } from '/vendor/three/OrbitControls.js';
+import { RoomEnvironment } from '/vendor/three/RoomEnvironment.js';
+import { mergeGeometries } from '/vendor/three/BufferGeometryUtils.js';
 
 const DEFAULT_LAYOUT_URL = '/js/garden-layout.json';
 

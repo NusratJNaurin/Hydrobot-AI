@@ -137,7 +137,7 @@ When deploying **Hydrobot.Ai** to Vercel:
 
 - **Framework Preset**: **Other** (or leave as Default / Automatic).
 - **Build Command**: `echo 'No build step required'` (or leave blank).
-- **Output Directory**: `.` (or leave blank).
+- **Output Directory**: `public` (or leave blank).
 - **Environment Variables**:
   - `GEMINI_API_KEY`: *(Required)* Your API key from Google AI Studio.
   - `GEMINI_MODEL`: *(Optional)* `gemini-2.5-flash`.
