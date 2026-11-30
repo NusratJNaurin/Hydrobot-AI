@@ -2220,7 +2220,7 @@ const empty = (icon, title, text, action = '') => `<div class="empty"><span clas
 const seg = (name, options, value, label) => `<div class="seg" role="group" aria-label="${label}">${options.map(([v, l]) => `<button type="button" data-seg="${name}" data-val="${v}" aria-pressed="${String(v) === String(value)}">${l}</button>`).join('')}</div>`;
 const SIM_TAG = '<span class="tag sim">' + ic('spark') + 'Demo Mode · rule-based AI</span>';
 const DEMO_TAG = '<span class="tag demo">Demo Mode · sample data</span>';
-const dataModeTag = () => isLiveMode() ? '<span class="tag live">Real Account · Live Data</span>' : DEMO_TAG;
+const dataModeTag = () => isLiveMode() ? '' : DEMO_TAG;
 const aiModeTag = () => isLiveMode() ? '<span class="tag live">' + ic('spark') + 'Real Account · rule-based engine</span>' : SIM_TAG;
 const noPerm = what => `<div class="notice">${ic('info')}<div>${what} is not available for the <b>${esc(ui.role)}</b> role.${isDemoAppMode() ? ' Switch roles from your profile menu to try it.' : ''}</div></div>`;
 function deleteBtnHtml(col, doc, act, label = 'Delete', cls = 'btn') {
@@ -2311,7 +2311,8 @@ function ghCard(g, opts = {}) {
     const hasVal = val !== null && val !== undefined && Number.isFinite(Number(val));
     const ms = hasVal && t?.[k] ? metricStatus(val, t[k]) : 'ok';
     const boxCls = ms === 'crit' && extraCritCls ? ` ${extraCritCls}` : '';
-    const unitHtml = s.unit ? `<span class="muted metric-unit">${s.unit}</span>` : '';
+    const unitStr = k === 'temp' ? '°C' : s.unit;
+    const unitHtml = unitStr ? `<span class="muted metric-unit">${unitStr}</span>` : '';
     return `<div class="metric${boxCls}"><small>${ic(s.icon)}${short}</small><b class="${ms === 'ok' ? '' : ms}">${hasVal ? `${num(val, s.dec)}${unitHtml ? ` ${unitHtml}` : ''}` : '<span class="muted">—</span>'}</b></div>`;
   };
   const crops = ghCrops(g.id);
@@ -2326,7 +2327,7 @@ function ghCard(g, opts = {}) {
   const zCount = Array.isArray(g.zones) ? g.zones.length : 0;
   return `<a class="gh-card st-${st}" href="#${esc(g.id)}" aria-label="${esc(g.name)}: ${ST_LABEL[st] || 'No data'}. Open monitoring page">
     <div class="gh-top"><div><b>${esc(g.name)}</b><div class="muted">${esc(crops.join(', ') || 'No active crop')}</div></div>${badge(st)}</div>
-    <div class="metrics">${m('temp', 'Temp')}${m('hum', 'Humidity')}${m('co2', 'CO₂')}<div class="metric"><small>${ic('sprout')}Plants</small><b>${num(ghPlants(g.id))}</b></div></div>
+    <div class="metrics" style="grid-template-columns:repeat(3,minmax(0,1fr))">${m('temp', 'Temp')}${m('hum', 'Humidity')}<div class="metric"><small>${ic('sprout')}Plants</small><b>${num(ghPlants(g.id))}</b></div></div>
     ${secondaryRow}
     <div class="gh-foot"><span>${esc(g.system)} · ${zCount} zone${zCount === 1 ? '' : 's'}</span><span>${footRight}</span></div></a>`;
 }
@@ -2338,11 +2339,11 @@ function alertFeed(list, full = false) {
   }
   return `<div class="alerts">${list.map(a => `<div class="alert ${a.sev} ${a.state === 'acknowledged' ? 'acked' : ''}">
     <span class="sev-ico">${ic(a.icon)}</span>
-    <div style="min-width:0"><b>${esc(a.title)}</b><p>${esc(a.detail)}</p>
-      <div class="alert-meta">${badge(a.sev)}<span class="tag">${a.kind}</span><span class="small muted">${ageText(a.age)}</span>${a.state === 'acknowledged' ? `<span class="small muted">Acknowledged${a.stateBy ? ' by ' + esc(a.stateBy) : ''}</span>` : ''}</div>
+    <div style="min-width:0"><b>${esc(a.title)}</b>${full ? `<p>${esc(a.detail)}</p>` : ''}
+      <div class="alert-meta"><span class="small muted">${ageText(a.age)}</span>${badge(a.sev)}<span class="tag">${a.kind}</span>${a.state === 'acknowledged' ? `<span class="small muted">Acknowledged${a.stateBy ? ' by ' + esc(a.stateBy) : ''}</span>` : ''}</div>
       ${full ? `<div class="toolbar" style="margin-top:8px">${a.link ? `<a class="btn sm" href="${a.link}">${a.linkLabel}</a>` : ''}${a.action ? `<button class="btn sm" data-act="${a.action.act}" data-id="${a.action.id}">${a.action.label}</button>` : ''}${a.state === 'new' ? `<button class="btn sm" data-act="alert-ack" data-id="${a.id}">Acknowledge</button>` : ''}${a.state !== 'resolved' ? `<button class="btn sm" data-act="alert-resolve" data-id="${a.id}">Mark resolved</button>` : `<button class="btn sm" data-act="alert-reopen" data-id="${a.id}">Reopen</button>`}</div>` : ''}
     </div>
-    ${!full ? (a.link ? `<a class="btn sm ghost" href="${a.link}" aria-label="${a.linkLabel}">${ic('chev')}</a>` : a.action ? `<button class="btn sm ghost" data-act="${a.action.act}" data-id="${a.action.id}" aria-label="${a.action.label}">${ic('chev')}</button>` : '') : ''}
+    ${!full ? `<div class="toolbar" style="align-self:center"><button class="btn sm" data-act="alert-view" data-id="${esc(a.id)}">View</button></div>` : ''}
   </div>`).join('')}</div>`;
 }
 function pipelineTable(list, actions = false) {
@@ -4395,6 +4396,20 @@ document.addEventListener('click', async e => {
     case 'alert-ack': setAlert(id, 'acknowledged'); break;
     case 'alert-resolve': setAlert(id, 'resolved'); break;
     case 'alert-reopen': setAlert(id, 'new'); break;
+    case 'alert-view': {
+      const a = alerts().find(x => x.id === id);
+      if (!a) break;
+      openModal({
+        title: a.title,
+        body: `<div style="display:grid;gap:12px">
+          <div style="display:flex;align-items:center;gap:8px">${badge(a.sev)}<span class="tag">${esc(a.kind)}</span><span class="muted small">${ageText(a.age)}</span></div>
+          <p style="line-height:1.5">${esc(a.detail)}</p>
+          ${a.state === 'acknowledged' ? `<p class="small muted">Acknowledged${a.stateBy ? ' by ' + esc(a.stateBy) : ''}</p>` : ''}
+        </div>`,
+        footer: `<div class="toolbar">${a.link ? `<a class="btn sm" href="${a.link}">${esc(a.linkLabel || 'Open link')}</a>` : ''}${a.action ? `<button class="btn sm" data-act="${a.action.act}" data-id="${esc(a.action.id)}">${esc(a.action.label)}</button>` : ''}${a.state === 'new' ? `<button class="btn sm" data-act="alert-ack" data-id="${esc(a.id)}">Acknowledge</button>` : ''}${a.state !== 'resolved' ? `<button class="btn sm" data-act="alert-resolve" data-id="${esc(a.id)}">Mark resolved</button>` : `<button class="btn sm" data-act="alert-reopen" data-id="${esc(a.id)}">Reopen</button>`}</div>`
+      });
+      break;
+    }
     case 'toggle-sound-push': {
       const api = window.HydrobotAlertsPush;
       if (!api) break;

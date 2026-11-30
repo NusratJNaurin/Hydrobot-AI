@@ -807,7 +807,7 @@
     row.innerHTML = `
       <span class="badge b-${stCls}">Garden: ${stText}</span>
       <span class="lg-conn-pill"><span class="lg-pulse-dot" style="background:var(--${sim ? 'info' : newest ? 'ok' : 'muted'})"></span>${sim ? 'Simulator Feed' : newest ? 'Live Feed' : 'Waiting for Sensor Data'}</span>
-      <span class="${sim ? 'lg-sim-badge' : 'tag live'}">${sim ? 'DEMO MODE · Simulated sensors (not real hardware)' : 'REAL ACCOUNT · Live Data'}</span>
+      ${sim ? '<span class="lg-sim-badge">DEMO MODE · Simulated sensors (not real hardware)</span>' : ''}
       <span class="tag">${esc(pumpBadge)}</span>
       <span class="tag" data-lg-top-age>${updatedAgoText(newest || null)}</span>
     `;
