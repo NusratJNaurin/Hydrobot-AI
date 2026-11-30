@@ -112,6 +112,10 @@
       return sensorProviders.size > 0 || Object.keys(liveTelemetryCache).length > 0;
     },
 
+    notifyHydrate() {
+      if (currentMode === MODES.LIVE) notify('hydrate');
+    },
+
     ingestSensorReading(ghId, metrics = {}, meta = {}) {
       if (!ghId || !metrics || typeof metrics !== 'object') return false;
       const now = Number(meta.at) || Date.now();
@@ -138,7 +142,7 @@
         if (arr.length > 500) arr.shift();
         changed = true;
       });
-      if (changed) {
+      if (changed && !meta.silent) {
         if (currentMode === MODES.LIVE) notify('telemetry');
       }
       return changed;

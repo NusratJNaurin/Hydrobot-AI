@@ -70,7 +70,10 @@ function applySecurityHeaders(headers = {}) {
   };
 }
 
+let envLoaded = false;
 function loadEnv() {
+  if (envLoaded) return;
+  envLoaded = true;
   const envFile = path.join(ROOT, '.env');
   if (!fs.existsSync(envFile)) return;
   for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {

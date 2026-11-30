@@ -294,6 +294,8 @@ const isDemoAppMode = () => typeof AuthState !== 'undefined' && AuthState.appMod
 const isAccountAppMode = () => typeof AuthState !== 'undefined' && AuthState.appMode === 'account';
 window.isAccountAppMode = isAccountAppMode;
 
+let _alertsFrameCache = null;
+
 const Store = {
   mode: 'idle',
   db: null,
@@ -318,6 +320,7 @@ const Store = {
     return h;
   },
   resetCollections(target) {
+    _alertsFrameCache = null;
     COLS.forEach(c => { target[c] = {}; });
   },
   isDemoSeed(col, id) {
@@ -346,18 +349,27 @@ const Store = {
       this.setupSyncListeners();
       this._inited = true;
     }
-    if ((isAccountAppMode() || isDemoAppMode()) && this.mode !== 'backend' && this.mode !== 'loading') {
+    if ((isAccountAppMode() || isDemoAppMode()) && this.mode !== 'backend' && this.mode !== 'loading' && !this._loadActivePromise) {
       await this.loadActiveMode();
     }
   },
   async loadActiveMode() {
     this.setupSyncListeners();
     if (isAccountAppMode() && AuthState.session?.access_token) {
+      if (this._loadActivePromise) return this._loadActivePromise;
       this.mode = 'loading';
-      const ok = await this.loadAccountFromBackend();
-      this.mode = ok ? 'backend' : 'idle';
-      if (ok) this.startPolling();
-      return ok;
+      scheduleRender();
+      this._loadActivePromise = (async () => {
+        try {
+          const ok = await this.loadAccountFromBackend();
+          this.mode = ok ? 'backend' : 'idle';
+          if (ok) this.startPolling();
+          return ok;
+        } finally {
+          this._loadActivePromise = null;
+        }
+      })();
+      return this._loadActivePromise;
     }
     if (isDemoAppMode()) {
       this.stopPolling();
@@ -394,6 +406,7 @@ const Store = {
     }
     if (window.HydrobotData) {
       window.HydrobotData.subscribe((_mode, reason) => {
+        _alertsFrameCache = null;
         if (reason !== 'hydrate') {
           window.LiveGardenUI?.updateInPlace?.();
           scheduleRender();
@@ -422,20 +435,80 @@ const Store = {
     }
     return data;
   },
+  async migrateLegacyRiversideInBackground(scopedFarmId) {
+    if (!isUuid(scopedFarmId)) return;
+    if (!this._migratedLegacyChecked) this._migratedLegacyChecked = new Set();
+    if (this._migratedLegacyChecked.has(scopedFarmId)) return;
+    this._migratedLegacyChecked.add(scopedFarmId);
+    try {
+      const legacyRes = await fetch('/api/farm-state?mode=live&farmId=riverside', {
+        method: 'GET',
+        cache: 'no-store',
+        headers: this.authHeaders(),
+      });
+      if (!legacyRes.ok) return;
+      const legacyData = await legacyRes.json().catch(() => null);
+      const legacyCols = legacyData?.collections || {};
+      const hasLegacy = ['greenhouses', 'batches', 'tasks', 'inventory', 'harvests', 'readings', 'orders', 'expenses', 'crops']
+        .some(c => Object.keys(legacyCols[c] || {}).length > 0);
+      if (!hasLegacy) return;
+      const mergeRes = await fetch('/api/farm-state', {
+        method: 'PUT',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ mode: 'live', farmId: scopedFarmId, op: 'merge', collections: legacyCols }),
+      });
+      if (!mergeRes.ok) return;
+      const mergeOut = await mergeRes.json().catch(() => null);
+      COLS.forEach(c => { this.accountData[c] = JSON.parse(JSON.stringify(legacyCols[c] || {})); });
+      if (mergeOut?.revision) this.rev.account = Number(mergeOut.revision);
+      _alertsFrameCache = null;
+      const tombstones = {};
+      Object.entries(legacyCols).forEach(([c, map]) => {
+        if (!map || typeof map !== 'object') return;
+        tombstones[c] = {};
+        Object.keys(map).forEach(id => { tombstones[c][id] = { id, _deleted: true }; });
+      });
+      void fetch('/api/farm-state', {
+        method: 'PUT',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ mode: 'live', farmId: 'riverside', op: 'merge', collections: tombstones }),
+      }).catch(() => {});
+      void window.SupabaseSync?.pushAllLocalToSupabase?.().catch(() => {});
+      scheduleRender();
+    } catch {}
+  },
   async loadAccountFromBackend() {
     if (!isAccountAppMode() || !AuthState.session?.access_token) return false;
     this.resetCollections(this.accountData);
     this.rev.account = -1;
     window.HydrobotData?.clearAllLiveData?.();
+    const scopedFarmId = this.scopeFarmId();
+    const useSb = isUuid(scopedFarmId) && Boolean(window.SupabaseSync);
     try {
-      const res = await this.fetchAccountState(-1);
-      if (res?.unavailable) {
+      const [backendOutcome, sbPrefetch] = await Promise.all([
+        this.fetchAccountState(-1).then(
+          val => ({ ok: true, val }),
+          err => ({ ok: false, err })
+        ),
+        useSb ? window.SupabaseSync.prefetchTables() : Promise.resolve(null),
+      ]);
+
+      if (!backendOutcome.ok && !useSb) {
+        throw backendOutcome.err;
+      }
+
+      const res = backendOutcome.ok ? backendOutcome.val : { unavailable: true };
+      if (!backendOutcome.ok && backendOutcome.err?.status === 401) {
         this.syncError = null;
         return false;
       }
-      if (res && !res.unchanged) {
+
+      let hasLocalBackfill = false;
+      if (res && !res.unavailable && !res.unchanged) {
         COLS.forEach(c => { this.accountData[c] = res.collections?.[c] || {}; });
         this.rev.account = Number(res.revision) || 0;
+        hasLocalBackfill = ['greenhouses', 'batches', 'tasks', 'inventory', 'harvests', 'readings']
+          .some(c => Object.keys(this.accountData[c] || {}).length > 0);
         if (window.HydrobotData) {
           window.HydrobotData.hydrateLiveData({
             telemetry: res.telemetry || {},
@@ -445,55 +518,30 @@ const Store = {
         }
       }
 
-      // Migrate legacy pre-UUID 'riverside' records into the user's Supabase UUID farm scope if empty
-      const scopedFarmId = this.scopeFarmId();
-      if (isUuid(scopedFarmId)) {
-        const hasAnyLocal = ['greenhouses', 'batches', 'tasks', 'inventory', 'harvests', 'readings', 'orders', 'expenses', 'crops']
-          .some(c => Object.keys(this.accountData[c] || {}).length > 0);
-        if (!hasAnyLocal) {
-          try {
-            const legacyRes = await fetch('/api/farm-state?mode=live&farmId=riverside', {
-              method: 'GET',
-              cache: 'no-store',
-              headers: this.authHeaders(),
-            });
-            if (legacyRes.ok) {
-              const legacyData = await legacyRes.json().catch(() => null);
-              const legacyCols = legacyData?.collections || {};
-              const hasLegacy = ['greenhouses', 'batches', 'tasks', 'inventory', 'harvests', 'readings', 'orders', 'expenses', 'crops']
-                .some(c => Object.keys(legacyCols[c] || {}).length > 0);
-              if (hasLegacy) {
-                const mergeRes = await fetch('/api/farm-state', {
-                  method: 'PUT',
-                  headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-                  body: JSON.stringify({ mode: 'live', farmId: scopedFarmId, op: 'merge', collections: legacyCols }),
-                });
-                if (mergeRes.ok) {
-                  const mergeOut = await mergeRes.json().catch(() => null);
-                  COLS.forEach(c => { this.accountData[c] = JSON.parse(JSON.stringify(legacyCols[c] || {})); });
-                  if (mergeOut?.revision) this.rev.account = Number(mergeOut.revision);
-                  const tombstones = {};
-                  Object.entries(legacyCols).forEach(([c, map]) => {
-                    if (!map || typeof map !== 'object') return;
-                    tombstones[c] = {};
-                    Object.keys(map).forEach(id => { tombstones[c][id] = { id, _deleted: true }; });
-                  });
-                  await fetch('/api/farm-state', {
-                    method: 'PUT',
-                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-                    body: JSON.stringify({ mode: 'live', farmId: 'riverside', op: 'merge', collections: tombstones }),
-                  }).catch(() => {});
-                }
-              }
-            }
-          } catch {}
-        }
-        if (window.SupabaseSync) {
-          await window.SupabaseSync.pullAll({ pushLocalFirst: true });
-          window.SupabaseSync.subscribeRealtime(scopedFarmId);
+      let sbOk = false;
+      if (useSb) {
+        sbOk = window.SupabaseSync.applyPrefetchedTables(sbPrefetch);
+        window.SupabaseSync.subscribeRealtime(scopedFarmId);
+        if (hasLocalBackfill) {
+          void window.SupabaseSync.pushAllLocalToSupabase().catch(() => {});
         }
       }
 
+      if (res?.unavailable && !sbOk) {
+        this.syncError = null;
+        return false;
+      }
+
+      if (isUuid(scopedFarmId)) {
+        const hasAnyData = ['greenhouses', 'batches', 'tasks', 'inventory', 'harvests', 'readings', 'orders', 'expenses', 'crops']
+          .some(c => Object.keys(this.accountData[c] || {}).length > 0);
+        if (!hasAnyData && res && !res.unavailable) {
+          void this.migrateLegacyRiversideInBackground(scopedFarmId);
+        }
+      }
+
+      _alertsFrameCache = null;
+      this._lastSbPullAt = Date.now();
       this.syncError = null;
       this.error = null;
       return true;
@@ -525,6 +573,7 @@ const Store = {
             resourceSeries: res.resourceSeries || [],
           });
         }
+        _alertsFrameCache = null;
         this.syncError = null;
         window.LiveGardenUI?.updateInPlace?.();
         scheduleRender();
@@ -591,6 +640,7 @@ const Store = {
         };
       }
       this.rev.demo = (Number(this.rev.demo) || 0) + 1;
+      _alertsFrameCache = null;
       this.syncError = null;
       window.LiveGardenUI?.updateInPlace?.();
       scheduleRender();
@@ -604,6 +654,7 @@ const Store = {
     delete clean.demo;
     const prev = this.accountData[col][doc.id];
     this.accountData[col] = { ...this.accountData[col], [doc.id]: clean };
+    _alertsFrameCache = null;
     try {
       const res = await fetch('/api/farm-state', {
         method: 'PUT',
@@ -631,6 +682,7 @@ const Store = {
       const copy = { ...this.accountData[col] };
       if (prev) copy[doc.id] = prev; else delete copy[doc.id];
       this.accountData[col] = copy;
+      _alertsFrameCache = null;
       throw e;
     }
     window.LiveGardenUI?.updateInPlace?.();
@@ -656,6 +708,7 @@ const Store = {
         createdKeys,
       };
       this.rev.demo = (Number(this.rev.demo) || 0) + 1;
+      _alertsFrameCache = null;
       window.LiveGardenUI?.updateInPlace?.();
       scheduleRender();
       return;
@@ -666,6 +719,7 @@ const Store = {
     const copy = { ...this.accountData[col] };
     delete copy[id];
     this.accountData[col] = copy;
+    _alertsFrameCache = null;
     try {
       const res = await fetch('/api/farm-state', {
         method: 'PUT',
@@ -683,6 +737,7 @@ const Store = {
       if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col, id, mode: 'account' });
     } catch (e) {
       if (prev) this.accountData[col] = { ...this.accountData[col], [id]: prev };
+      _alertsFrameCache = null;
       throw e;
     }
     window.LiveGardenUI?.updateInPlace?.();
@@ -972,6 +1027,7 @@ function historicalRatio(crop) {
 
 /* Alerts derived from sensors, inventory, tasks and observations */
 function alerts() {
+  if (_alertsFrameCache) return _alertsFrameCache;
   const list = [];
   const live = isLiveMode();
   greenhouses().forEach(g => {
@@ -1005,7 +1061,9 @@ function alerts() {
     });
   }
   const sevRank = { crit: 0, warn: 1 };
-  return list.sort((a, b) => (a.state === 'acknowledged') - (b.state === 'acknowledged') || sevRank[a.sev] - sevRank[b.sev] || a.age - b.age);
+  list.sort((a, b) => (a.state === 'acknowledged') - (b.state === 'acknowledged') || sevRank[a.sev] - sevRank[b.sev] || a.age - b.age);
+  _alertsFrameCache = list;
+  return list;
 }
 const activeAlerts = () => alerts().filter(a => a.state !== 'resolved');
 const ageText = m => m < 60 ? `${Math.max(1, m)} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
@@ -1127,40 +1185,16 @@ let sbClient = null;
 let isSupabaseConfigured = false;
 
 async function loadRuntimeConfigAndInitSupabase() {
-  try {
-    const res = await fetch('/api/config', { cache: 'no-store' });
-    if (res.ok) {
-      const cfg = await res.json();
-      const url = String(cfg?.supabaseUrl || '').trim();
-      const key = String(cfg?.supabaseAnonKey || '').trim();
-      const vapidKey = String(cfg?.vapidPublicKey || window.VAPID_PUBLIC_KEY || '').trim();
-      if (vapidKey) window.VAPID_PUBLIC_KEY = vapidKey;
-
-      if (
-        window.supabase &&
-        url &&
-        url !== 'https://your-project.supabase.co' &&
-        key &&
-        key !== 'your-anon-key'
-      ) {
-        sbClient = window.supabase.createClient(url, key, {
-          auth: {
-            autoRefreshToken: true,
-            persistSession: true,
-            detectSessionInUrl: true,
-          }
-        });
-        isSupabaseConfigured = true;
-      }
-    }
-  } catch (e) {
-    console.warn('Failed to load runtime config from /api/config, falling back:', e);
-  }
-
-  if (!isSupabaseConfigured && window.SUPABASE_URL && window.SUPABASE_ANON_KEY) {
-    const url = String(window.SUPABASE_URL).trim();
-    const key = String(window.SUPABASE_ANON_KEY).trim();
-    if (url && url !== 'https://your-project.supabase.co' && key && key !== 'your-anon-key' && window.supabase) {
+  const tryInitClient = (rawUrl, rawKey) => {
+    const url = String(rawUrl || '').trim();
+    const key = String(rawKey || '').trim();
+    if (
+      window.supabase &&
+      url &&
+      url !== 'https://your-project.supabase.co' &&
+      key &&
+      key !== 'your-anon-key'
+    ) {
       sbClient = window.supabase.createClient(url, key, {
         auth: {
           autoRefreshToken: true,
@@ -1169,6 +1203,22 @@ async function loadRuntimeConfigAndInitSupabase() {
         }
       });
       isSupabaseConfigured = true;
+      return true;
+    }
+    return false;
+  };
+
+  if (!tryInitClient(window.SUPABASE_URL, window.SUPABASE_ANON_KEY)) {
+    try {
+      const res = await fetch('/api/config', { cache: 'no-store' });
+      if (res.ok) {
+        const cfg = await res.json();
+        const vapidKey = String(cfg?.vapidPublicKey || window.VAPID_PUBLIC_KEY || '').trim();
+        if (vapidKey) window.VAPID_PUBLIC_KEY = vapidKey;
+        tryInitClient(cfg?.supabaseUrl, cfg?.supabaseAnonKey);
+      }
+    } catch (e) {
+      console.warn('Failed to load runtime config from /api/config:', e);
     }
   }
 
@@ -1199,6 +1249,7 @@ window.AuthState = AuthState;
 function resetSensitiveStateOnSignOut(opts = {}) {
   const preserveAuthView = Boolean(opts && opts.preserveAuthView);
   const keepDemoMode = Boolean(opts && opts.keepDemoMode);
+  activeAccountUserId = '';
   AuthState.session = null;
   AuthState.user = null;
   AuthState.profile = null;
@@ -1385,6 +1436,8 @@ async function initAuth() {
         AuthState.user = nextSession?.user || null;
         if (event === 'PASSWORD_RECOVERY') {
           AuthState.authView = 'reset';
+        } else if (event === 'TOKEN_REFRESHED' && isAccountAppMode() && activeAccountUserId === nextSession.user?.id) {
+          return;
         } else if (AuthState.authView !== 'reset' && AuthState.authView !== 'verify') {
           await activateAccountSession();
         }
@@ -1409,10 +1462,13 @@ async function initAuth() {
 async function loadUserProfile() {
   if (!sbClient || !AuthState.user) return null;
   try {
-    const { data, error } = await sbClient.from('profiles').select('*');
+    const { data, error } = await sbClient
+      .from('profiles')
+      .select('*')
+      .eq('id', AuthState.user.id)
+      .maybeSingle();
     if (error) throw error;
-    const rows = Array.isArray(data) ? data : [];
-    AuthState.profile = rows.find(p => p.id === AuthState.user.id) || rows[0] || null;
+    AuthState.profile = data || null;
   } catch (e) {
     console.warn('profiles RLS query skipped:', e?.message || e);
     AuthState.profile = null;
@@ -1423,11 +1479,15 @@ async function loadUserProfile() {
 async function loadEquipmentCommands() {
   if (!sbClient || !AuthState.user || AuthState.isDemoAuth) return [];
   try {
-    const { data, error } = await sbClient
+    let query = sbClient
       .from('equipment_commands')
       .select('*')
       .order('created_at', { ascending: false })
       .limit(25);
+    if (isUuid(AuthState.currentFarmId)) {
+      query = query.eq('farm_id', AuthState.currentFarmId);
+    }
+    const { data, error } = await query;
     if (error) throw error;
     AuthState.equipmentCommands = Array.isArray(data) ? data : [];
   } catch (e) {
@@ -1486,8 +1546,23 @@ function subscribeEquipmentCommandsRealtime() {
 }
 
 let activateAccountInFlight = null;
+let activateAccountUserId = '';
+let activeAccountUserId = '';
 async function activateAccountSession() {
-  if (activateAccountInFlight) return activateAccountInFlight;
+  const uid = AuthState.user?.id || '';
+  if (activateAccountInFlight && activateAccountUserId === uid) {
+    return activateAccountInFlight;
+  }
+  if (
+    uid &&
+    activeAccountUserId === uid &&
+    isAccountAppMode() &&
+    AuthState.farmLoadStatus === 'ready' &&
+    isUuid(AuthState.currentFarmId)
+  ) {
+    return;
+  }
+  activateAccountUserId = uid;
   activateAccountInFlight = (async () => {
     try {
       AuthState.appMode = 'account';
@@ -1501,8 +1576,11 @@ async function activateAccountSession() {
       syncUiRoleFromAuth();
       window.HydrobotData?.setMode?.('live');
       await loadUserFarms();
+      if (AuthState.farmLoadStatus === 'ready' && isUuid(AuthState.currentFarmId)) {
+        activeAccountUserId = uid;
+      }
       window.HydrobotAlertsPush?.syncSubscriptionIfActive?.();
-      if (isAccountAppMode() && Store.mode !== 'backend') {
+      if (isAccountAppMode() && AuthState.farmLoadStatus === 'ready' && Store.mode === 'idle') {
         await Store.loadActiveMode();
       }
     } finally {
@@ -1628,7 +1706,7 @@ async function loadUserFarms() {
     if (AuthState.authView === 'create_farm' || AuthState.authView === 'signin' || AuthState.authView === 'signup') {
       AuthState.authView = 'welcome';
     }
-    await loadEquipmentCommands();
+    void loadEquipmentCommands().then(() => scheduleRender());
     subscribeEquipmentCommandsRealtime();
     if (isAccountAppMode()) {
       await Store.loadActiveMode();
@@ -1725,8 +1803,7 @@ function renderSignIn() {
       <div class="hb-auth-header">${hydrobotLogoHtml()}</div>
       <div class="auth-card">
         ${renderAuthTabs('signin')}
-        <h2>Sign in to Real Account</h2>
-        <p>Access your private, isolated farm workspace with full control over all records.</p>
+        <h2>Sign in</h2>
         ${AuthState.isDemoAuth ? `<div class="notice warn" style="margin-bottom:16px">${ic('info')}<div><b>Authentication unavailable:</b> Supabase is not configured in this environment. Use Demo Mode below to explore.</div></div>` : ''}
         ${AuthState.error ? `<div class="alert-box">${ic('alert')}<div>${esc(AuthState.error)}</div></div>` : ''}
         ${AuthState.successMsg ? `<div class="success-box">${esc(AuthState.successMsg)}</div>` : ''}
@@ -1766,8 +1843,7 @@ function renderSignUp() {
       <div class="hb-auth-header">${hydrobotLogoHtml()}</div>
       <div class="auth-card">
         ${renderAuthTabs('signup')}
-        <h2>Create your real account</h2>
-        <p>Every new account starts with a clean, empty workspace and full record control.</p>
+        <h2>Create your account</h2>
         ${AuthState.isDemoAuth ? `<div class="alert-box">${ic('alert')}<div>Registration requires an active Supabase configuration. Public sign-up is disabled in this environment.</div></div>` : ''}
         ${AuthState.error ? `<div class="alert-box">${ic('alert')}<div>${esc(AuthState.error)}</div></div>` : ''}
         ${AuthState.successMsg ? `<div class="success-box">${esc(AuthState.successMsg)}</div>` : ''}
@@ -2043,6 +2119,7 @@ function renderFarmRecoveryScreen() {
 }
 
 function render() {
+  _alertsFrameCache = null;
   const view = $('#view');
   const isSignedOut = AuthState.appMode === 'none' || (isAccountAppMode() && !AuthState.session) || AuthState.authView === 'reset' || AuthState.authView === 'verify';
   const isLandingWelcome = isSignedOut && AuthState.authView === 'welcome';
@@ -4194,13 +4271,21 @@ document.addEventListener('click', async e => {
   const signOutBtn = t.closest('[data-act="auth-signout"]');
   if (signOutBtn) {
     e.preventDefault();
+    closePops();
+    closeModal();
     if (isDemoAppMode()) {
       exitDemoToAuth('welcome');
       return;
     }
-    if (sbClient) await sbClient.auth.signOut();
+    try {
+      if (sbClient) {
+        await sbClient.auth.signOut().catch(() => {});
+      }
+    } catch {}
     resetSensitiveStateOnSignOut();
+    AuthState.authView = 'signin';
     render();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
     return;
   }
   if (t.closest('[data-close]')) { closeModal(); return; }
@@ -4781,14 +4866,16 @@ new MutationObserver(scheduleRender).observe(document.documentElement, { attribu
   initTheme();
   getKnowledgeBase();
   await loadRuntimeConfigAndInitSupabase();
-  await initAuth();
   const h0 = location.hash.replace('#', '');
   ui.route = resolveRoute(h0) ? h0 : 'dashboard';
+  await initAuth();
   render();
   const samplePromise = (async () => {
     try { if (!window.claude || typeof claude.use !== 'function') return; const s = await claude.use('sample'); if (!s) return; ui.sample = s; const lim = await s.limits().catch(() => null); ui.sampleImages = !!(lim && lim.images); scheduleRender(); } catch (e) { }
   })();
-  await Store.init();
+  if (isDemoAppMode() || (isAccountAppMode() && AuthState.farmLoadStatus === 'ready' && Store.mode === 'idle')) {
+    await Store.init();
+  }
   const h1 = location.hash.replace('#', '');
   if (h1 && resolveRoute(h1)) ui.route = h1;
   render();

@@ -653,8 +653,17 @@
     if (!ctx || typeof global.Store === 'undefined') return;
     const acc = global.Store.accountData || {};
 
-    // 1. Zones first (FK dependency for readings, batches, tasks, harvests, alerts)
     const ghs = Object.values(acc.greenhouses || {}).filter(g => g && !g._deleted);
+    const bs = Object.values(acc.batches || {}).filter(b => b && !b._deleted);
+    const rds = Object.values(acc.readings || {}).filter(r => r && !r._deleted);
+    const tks = Object.values(acc.tasks || {}).filter(t => t && !t._deleted);
+    const inv = Object.values(acc.inventory || {}).filter(i => i && !i._deleted);
+    const hvs = Object.values(acc.harvests || {}).filter(h => h && !h._deleted);
+    if (!ghs.length && !bs.length && !rds.length && !tks.length && !inv.length && !hvs.length) {
+      return;
+    }
+
+    // 1. Zones first (FK dependency for readings, batches, tasks, harvests, alerts)
     if (ghs.length) {
       const payloads = ghs.map(g => buildZonePayload(ctx, g));
       const { error } = await ctx.sb.from('zones').upsert(payloads, { onConflict: 'id' });
@@ -663,7 +672,6 @@
     }
 
     // 2. Crop batches (FK dependency for harvest_logs)
-    const bs = Object.values(acc.batches || {}).filter(b => b && !b._deleted);
     if (bs.length) {
       const payloads = bs.map(b => buildBatchPayload(ctx, b));
       const { error } = await ctx.sb.from('crop_batches').upsert(payloads, { onConflict: 'id' });
@@ -672,11 +680,6 @@
     }
 
     // 3. Readings, Tasks, Inventory, Harvests in parallel
-    const rds = Object.values(acc.readings || {}).filter(r => r && !r._deleted);
-    const tks = Object.values(acc.tasks || {}).filter(t => t && !t._deleted);
-    const inv = Object.values(acc.inventory || {}).filter(i => i && !i._deleted);
-    const hvs = Object.values(acc.harvests || {}).filter(h => h && !h._deleted);
-
     await Promise.all([
       rds.length ? Promise.resolve(ctx.sb.from('sensor_readings').upsert(rds.map(r => buildReadingPayload(ctx, r)), { onConflict: 'id' })).catch(() => {}) : null,
       tks.length ? Promise.resolve(ctx.sb.from('farmer_tasks').upsert(tks.map(t => buildTaskPayload(ctx, t)), { onConflict: 'id' })).catch(() => {}) : null,
@@ -685,6 +688,336 @@
     ]);
 
     await syncDerivedAlerts();
+  }
+
+  async function fetchTables(ctx) {
+    const [zonesRes, devicesRes, readingsRes, alertsRes, batchesRes, tasksRes, invRes, harvestsRes] = await Promise.all([
+      ctx.sb.from('zones').select('*').eq('farm_id', ctx.farmId).order('created_at', { ascending: true }),
+      ctx.sb.from('devices').select('*').eq('farm_id', ctx.farmId).order('created_at', { ascending: true }),
+      ctx.sb.from('sensor_readings').select('*').eq('farm_id', ctx.farmId).order('recorded_at', { ascending: false }).limit(200),
+      ctx.sb.from('alerts').select('*').eq('farm_id', ctx.farmId).order('created_at', { ascending: false }).limit(100),
+      ctx.sb.from('crop_batches').select('*').eq('farm_id', ctx.farmId).order('created_at', { ascending: true }),
+      ctx.sb.from('farmer_tasks').select('*').eq('farm_id', ctx.farmId).order('created_at', { ascending: true }),
+      ctx.sb.from('inventory_items').select('*').eq('farm_id', ctx.farmId).order('name', { ascending: true }),
+      ctx.sb.from('harvest_logs').select('*').eq('farm_id', ctx.farmId).order('harvested_at', { ascending: false }).limit(200),
+    ]);
+    return { ctx, zonesRes, devicesRes, readingsRes, alertsRes, batchesRes, tasksRes, invRes, harvestsRes };
+  }
+
+  function applyPulledTables(bundle) {
+    if (!bundle || typeof global.Store === 'undefined') return false;
+    const { ctx, zonesRes, devicesRes, readingsRes, alertsRes, batchesRes, tasksRes, invRes, harvestsRes } = bundle;
+    if (!ctx) return false;
+    const acc = global.Store.accountData;
+    let changed = false;
+
+    const zoneUuidToLocal = new Map();
+    const rebuildZoneLookup = () => {
+      zoneUuidToLocal.clear();
+      Object.values(acc.greenhouses || {}).forEach(g => {
+        if (!g || g._deleted) return;
+        zoneUuidToLocal.set(g.id, g.id);
+        zoneUuidToLocal.set(deterministicUuid(ctx.farmId, 'zones', g.id), g.id);
+      });
+    };
+    rebuildZoneLookup();
+
+    // 1. Zones -> greenhouses & targets
+    if (!zonesRes.error && Array.isArray(zonesRes.data)) {
+      zonesRes.data.forEach(z => {
+        knownSyncedZones.add(z.id);
+        const localId = zoneUuidToLocal.get(z.id) || z.id;
+        const existing = acc.greenhouses[localId];
+        if (!existing) {
+          acc.greenhouses[localId] = {
+            id: localId,
+            code: String(z.name || 'A').slice(0, 2).toUpperCase(),
+            name: z.name || 'Greenhouse',
+            system: mapZoneTypeToSystem(z.zone_type),
+            area: 300,
+            reservoirLiters: 1800,
+            zones: ['Z1'],
+            main: '',
+            updatedAt: Date.parse(z.created_at) || Date.now(),
+          };
+          zoneUuidToLocal.set(z.id, localId);
+          zoneUuidToLocal.set(deterministicUuid(ctx.farmId, 'zones', localId), localId);
+          changed = true;
+        } else if (existing.name !== z.name && z.name) {
+          existing.name = z.name;
+          changed = true;
+        }
+
+        if (z.target_ph_min != null || z.target_ec_min != null || z.target_temp_min != null) {
+          const prevT = acc.targets[localId]?.ranges || {};
+          const baseT = typeof global.FALLBACK_TARGETS !== 'undefined' ? global.FALLBACK_TARGETS : {};
+          const nextRanges = {
+            ...baseT,
+            ...prevT,
+            ...(z.target_ph_min != null && z.target_ph_max != null ? { ph: [+z.target_ph_min, +z.target_ph_max] } : {}),
+            ...(z.target_ec_min != null && z.target_ec_max != null ? { ec: [+z.target_ec_min, +z.target_ec_max] } : {}),
+            ...(z.target_temp_min != null && z.target_temp_max != null ? { temp: [+z.target_temp_min, +z.target_temp_max] } : {}),
+          };
+          const prevJson = JSON.stringify(acc.targets[localId]?.ranges || {});
+          if (!acc.targets[localId] || prevJson !== JSON.stringify(nextRanges)) {
+            acc.targets[localId] = { id: localId, ranges: nextRanges };
+            changed = true;
+          }
+        }
+      });
+    }
+
+    // 2. Devices
+    if (!devicesRes.error && Array.isArray(devicesRes.data)) {
+      farmDevices = devicesRes.data.map(d => ({
+        ...d,
+        _localGhId: d.zone_id ? (zoneUuidToLocal.get(d.zone_id) || d.zone_id) : null,
+      }));
+    }
+
+    // 3. Sensor readings -> Store.accountData.readings & HydrobotData (silent batch ingest)
+    let ingestedLiveReadings = false;
+    if (!readingsRes.error && Array.isArray(readingsRes.data)) {
+      const allGhs = Object.values(acc.greenhouses || {}).filter(g => g && !g._deleted);
+      const fallbackGhId = allGhs[0]?.id || null;
+      const byIdReading = new Map();
+      Object.values(acc.readings || {}).forEach(r => {
+        if (r && !r._deleted) byIdReading.set(deterministicUuid(ctx.farmId, 'sensor_readings', r.id), r);
+      });
+
+      const sortedOldestFirst = readingsRes.data.slice().reverse();
+      sortedOldestFirst.forEach(sr => {
+        const matchedGhId = (sr.zone_id && zoneUuidToLocal.get(sr.zone_id)) || fallbackGhId;
+        if (!matchedGhId) return;
+        const atMs = Date.parse(sr.recorded_at) || Date.now();
+        const metrics = {};
+        if (sr.air_temp != null) metrics.temp = +sr.air_temp;
+        if (sr.humidity != null) metrics.hum = +sr.humidity;
+        if (sr.water_temp != null) metrics.wt = +sr.water_temp;
+        if (sr.ph != null) metrics.ph = +sr.ph;
+        if (sr.ec != null) metrics.ec = +sr.ec;
+        if (sr.water_level_pct != null) metrics.res = +sr.water_level_pct;
+
+        if (!byIdReading.has(sr.id)) {
+          const rDoc = {
+            id: sr.id,
+            ghId: matchedGhId,
+            at: atMs,
+            by: sr.device_id ? 'Sensor node' : 'Supabase',
+            ...metrics,
+          };
+          acc.readings[sr.id] = rDoc;
+          changed = true;
+        }
+        if (Object.keys(metrics).length && global.HydrobotData) {
+          if (global.HydrobotData.ingestSensorReading(matchedGhId, metrics, {
+            at: atMs,
+            source: sr.device_id ? 'sensor' : 'manual',
+            silent: true,
+          })) {
+            ingestedLiveReadings = true;
+          }
+        }
+      });
+    }
+    if (ingestedLiveReadings) {
+      global.HydrobotData?.notifyHydrate?.();
+    }
+
+    // 4. Crop batches
+    const batchUuidToLocal = new Map();
+    if (!batchesRes.error && Array.isArray(batchesRes.data)) {
+      const byUuidBatch = new Map();
+      Object.values(acc.batches || {}).forEach(b => {
+        if (!b || b._deleted) return;
+        const uuid = deterministicUuid(ctx.farmId, 'crop_batches', b.id);
+        byUuidBatch.set(uuid, b);
+        batchUuidToLocal.set(b.id, b.id);
+        batchUuidToLocal.set(uuid, b.id);
+      });
+      batchesRes.data.forEach(cb => {
+        knownSyncedBatches.add(cb.id);
+        const localBatch = byUuidBatch.get(cb.id);
+        if (!localBatch) {
+          acc.batches[cb.id] = {
+            id: cb.id,
+            crop: cb.crop_name || 'Crop',
+            variety: cb.variety || '',
+            ghId: (cb.zone_id && zoneUuidToLocal.get(cb.zone_id)) || '',
+            zone: 'Z1',
+            plants: Number(cb.plant_count) || 0,
+            plantedOn: cb.planted_at || '',
+            expectedHarvest: cb.expected_harvest_at || '',
+            stage: mapDbToStage(cb.growth_stage),
+            health: cb.health_status === 'critical' ? 40 : cb.health_status === 'attention' ? 65 : 92,
+            estKg: 0,
+            notes: cb.notes || '',
+          };
+          batchUuidToLocal.set(cb.id, cb.id);
+          changed = true;
+        } else {
+          const nextStage = mapDbToStage(cb.growth_stage);
+          if (localBatch.stage !== nextStage) { localBatch.stage = nextStage; changed = true; }
+          if (cb.plant_count != null && Number(localBatch.plants) !== Number(cb.plant_count)) {
+            localBatch.plants = Number(cb.plant_count) || 0;
+            changed = true;
+          }
+        }
+      });
+    } else {
+      Object.values(acc.batches || {}).forEach(b => {
+        if (!b || b._deleted) return;
+        batchUuidToLocal.set(b.id, b.id);
+        batchUuidToLocal.set(deterministicUuid(ctx.farmId, 'crop_batches', b.id), b.id);
+      });
+    }
+
+    // 5. Farmer tasks
+    if (!tasksRes.error && Array.isArray(tasksRes.data)) {
+      const byUuidTask = new Map();
+      Object.values(acc.tasks || {}).forEach(t => {
+        if (t && !t._deleted) byUuidTask.set(deterministicUuid(ctx.farmId, 'farmer_tasks', t.id), t);
+      });
+      tasksRes.data.forEach(ft => {
+        const localTask = byUuidTask.get(ft.id);
+        if (!localTask) {
+          const dObj = ft.due_at ? new Date(ft.due_at) : null;
+          acc.tasks[ft.id] = {
+            id: ft.id,
+            title: ft.title || 'Task',
+            notes: ft.description || '',
+            ghId: (ft.zone_id && zoneUuidToLocal.get(ft.zone_id)) || '',
+            assignee: typeof global.currentUser === 'function' ? global.currentUser().name : 'Team',
+            priority: mapDbToPriority(ft.priority),
+            status: mapDbToTaskStatus(ft.status),
+            due: dObj ? dObj.toISOString().slice(0, 10) : '',
+            time: dObj ? dObj.toISOString().slice(11, 16) : '09:00',
+          };
+          changed = true;
+        } else {
+          const mappedStatus = mapDbToTaskStatus(ft.status);
+          if (localTask.status !== mappedStatus) {
+            localTask.status = mappedStatus;
+            changed = true;
+          }
+        }
+      });
+    }
+
+    // 6. Inventory items
+    if (!invRes.error && Array.isArray(invRes.data)) {
+      const byUuidInv = new Map();
+      Object.values(acc.inventory || {}).forEach(i => {
+        if (i && !i._deleted) byUuidInv.set(deterministicUuid(ctx.farmId, 'inventory_items', i.id), i);
+      });
+      invRes.data.forEach(ii => {
+        const localInv = byUuidInv.get(ii.id);
+        if (!localInv) {
+          acc.inventory[ii.id] = {
+            id: ii.id,
+            name: ii.name || 'Item',
+            category: mapDbToCategory(ii.category),
+            qty: Number(ii.quantity) || 0,
+            unit: ii.unit || 'units',
+            threshold: Number(ii.reorder_threshold) || 0,
+            supplier: '',
+          };
+          changed = true;
+        } else if (ii.quantity != null && Number(localInv.qty) !== Number(ii.quantity)) {
+          localInv.qty = Number(ii.quantity) || 0;
+          changed = true;
+        }
+      });
+    }
+
+    // 7. Harvest logs
+    if (!harvestsRes.error && Array.isArray(harvestsRes.data)) {
+      const byUuidHarv = new Map();
+      Object.values(acc.harvests || {}).forEach(h => {
+        if (h && !h._deleted) byUuidHarv.set(deterministicUuid(ctx.farmId, 'harvest_logs', h.id), h);
+      });
+      harvestsRes.data.forEach(hl => {
+        if (!byUuidHarv.has(hl.id)) {
+          acc.harvests[hl.id] = {
+            id: hl.id,
+            batchId: (hl.batch_id && batchUuidToLocal.get(hl.batch_id)) || '',
+            crop: hl.crop_name || 'Crop',
+            ghId: (hl.zone_id && zoneUuidToLocal.get(hl.zone_id)) || '',
+            date: hl.harvested_at ? String(hl.harvested_at).slice(0, 10) : '',
+            estKg: Number(hl.weight_kg) || 0,
+            actualKg: Number(hl.weight_kg) || 0,
+            grade: hl.quality_grade || 'A',
+            revenue: Number(hl.revenue_qar) || 0,
+          };
+          changed = true;
+        }
+      });
+    }
+
+    // 8. Alerts (merge ESP32 / manual Supabase alerts + status changes from pager)
+    if (!alertsRes.error && Array.isArray(alertsRes.data)) {
+      const derivedAlerts = typeof global.alerts === 'function' ? global.alerts().filter(a => !a._fromSupabase) : [];
+      const derivedByUuid = new Map(derivedAlerts.map(a => [deterministicUuid(ctx.farmId, 'alerts', a.id), a]));
+      const nextExternal = [];
+
+      alertsRes.data.forEach(row => {
+        const matchedDerived = derivedByUuid.get(row.id);
+        if (matchedDerived) {
+          const targetState = row.status === 'resolved' ? 'resolved' : row.is_muted ? 'acknowledged' : 'new';
+          const curLocal = acc.alerts[matchedDerived.id]?.status || 'new';
+          if (curLocal !== targetState && (row.is_muted || row.status === 'resolved')) {
+            acc.alerts[matchedDerived.id] = { id: matchedDerived.id, status: targetState, updatedBy: 'Supabase' };
+            changed = true;
+          }
+          return;
+        }
+        const ghId = row.zone_id ? zoneUuidToLocal.get(row.zone_id) : null;
+        const ghLabel = ghId && typeof global.ghName === 'function' ? global.ghName(ghId) : null;
+        const createdMs = Date.parse(row.created_at) || Date.now();
+        const ageMin = Math.max(1, Math.round((Date.now() - createdMs) / 60000));
+        const state = row.status === 'resolved' ? 'resolved' : row.is_muted ? 'acknowledged' : 'new';
+        nextExternal.push({
+          id: row.id,
+          _sbId: row.id,
+          _fromSupabase: true,
+          sev: row.severity === 'critical' ? 'crit' : 'warn',
+          kind: row.status === 'escalated' ? 'Escalated alert' : 'Supabase alert',
+          icon: 'alert',
+          title: row.metric_label || 'System alert',
+          detail: `${ghLabel ? ghLabel + ' · ' : ''}Synced from Supabase${row.snoozed_until ? ' · Snoozed' : ''}.`,
+          link: ghId ? '#' + ghId : '#alerts',
+          linkLabel: ghLabel ? 'Open ' + ghLabel : 'Open alerts',
+          age: ageMin,
+          state,
+          stateBy: row.is_muted ? 'Pager / Supabase' : undefined,
+        });
+      });
+      externalAlerts = nextExternal;
+      changed = true;
+    }
+
+    const ok = ![zonesRes, readingsRes, alertsRes, batchesRes, tasksRes, invRes, harvestsRes].every(r => Boolean(r?.error));
+    return { changed, ok };
+  }
+
+  async function prefetchTables() {
+    const ctx = getContext();
+    if (!ctx || typeof global.Store === 'undefined') return null;
+    try {
+      return await fetchTables(ctx);
+    } catch (e) {
+      console.warn('Supabase prefetchTables error:', e?.message || e);
+      return null;
+    }
+  }
+
+  function applyPrefetchedTables(bundle) {
+    const res = applyPulledTables(bundle);
+    if (res && res.changed) {
+      global.LiveGardenUI?.updateInPlace?.();
+      global.scheduleRender?.();
+    }
+    return Boolean(res && res.ok);
   }
 
   async function pullAll(opts = {}) {
@@ -697,278 +1030,12 @@
 
     pullInFlight = (async () => {
       try {
+        const bundle = await fetchTables(ctx);
+        const res = applyPulledTables(bundle);
         if (opts.pushLocalFirst) {
-          await pushAllLocalToSupabase();
+          void pushAllLocalToSupabase().catch(() => {});
         }
-
-        const [zonesRes, devicesRes, readingsRes, alertsRes, batchesRes, tasksRes, invRes, harvestsRes] = await Promise.all([
-          ctx.sb.from('zones').select('*').eq('farm_id', ctx.farmId).order('created_at', { ascending: true }),
-          ctx.sb.from('devices').select('*').eq('farm_id', ctx.farmId).order('created_at', { ascending: true }),
-          ctx.sb.from('sensor_readings').select('*').eq('farm_id', ctx.farmId).order('recorded_at', { ascending: false }).limit(200),
-          ctx.sb.from('alerts').select('*').eq('farm_id', ctx.farmId).order('created_at', { ascending: false }).limit(100),
-          ctx.sb.from('crop_batches').select('*').eq('farm_id', ctx.farmId).order('created_at', { ascending: true }),
-          ctx.sb.from('farmer_tasks').select('*').eq('farm_id', ctx.farmId).order('created_at', { ascending: true }),
-          ctx.sb.from('inventory_items').select('*').eq('farm_id', ctx.farmId).order('name', { ascending: true }),
-          ctx.sb.from('harvest_logs').select('*').eq('farm_id', ctx.farmId).order('harvested_at', { ascending: false }).limit(200),
-        ]);
-
-        const acc = global.Store.accountData;
-        let changed = false;
-
-        // 1. Zones -> greenhouses & targets
-        if (!zonesRes.error && Array.isArray(zonesRes.data)) {
-          zonesRes.data.forEach(z => {
-            knownSyncedZones.add(z.id);
-            const localId = findLocalGhIdByZoneUuid(z.id) || z.id;
-            const existing = acc.greenhouses[localId];
-            if (!existing) {
-              acc.greenhouses[localId] = {
-                id: localId,
-                code: String(z.name || 'A').slice(0, 2).toUpperCase(),
-                name: z.name || 'Greenhouse',
-                system: mapZoneTypeToSystem(z.zone_type),
-                area: 300,
-                reservoirLiters: 1800,
-                zones: ['Z1'],
-                main: '',
-                updatedAt: Date.parse(z.created_at) || Date.now(),
-              };
-              changed = true;
-            } else if (existing.name !== z.name && z.name) {
-              existing.name = z.name;
-              changed = true;
-            }
-
-            if (z.target_ph_min != null || z.target_ec_min != null || z.target_temp_min != null) {
-              const prevT = acc.targets[localId]?.ranges || {};
-              const baseT = typeof global.FALLBACK_TARGETS !== 'undefined' ? global.FALLBACK_TARGETS : {};
-              const nextRanges = {
-                ...baseT,
-                ...prevT,
-                ...(z.target_ph_min != null && z.target_ph_max != null ? { ph: [+z.target_ph_min, +z.target_ph_max] } : {}),
-                ...(z.target_ec_min != null && z.target_ec_max != null ? { ec: [+z.target_ec_min, +z.target_ec_max] } : {}),
-                ...(z.target_temp_min != null && z.target_temp_max != null ? { temp: [+z.target_temp_min, +z.target_temp_max] } : {}),
-              };
-              const prevJson = JSON.stringify(acc.targets[localId]?.ranges || {});
-              if (!acc.targets[localId] || prevJson !== JSON.stringify(nextRanges)) {
-                acc.targets[localId] = { id: localId, ranges: nextRanges };
-                changed = true;
-              }
-            }
-          });
-        }
-
-        // 2. Devices
-        if (!devicesRes.error && Array.isArray(devicesRes.data)) {
-          farmDevices = devicesRes.data.map(d => ({
-            ...d,
-            _localGhId: d.zone_id ? (findLocalGhIdByZoneUuid(d.zone_id) || d.zone_id) : null,
-          }));
-        }
-
-        // 3. Sensor readings -> Store.accountData.readings & HydrobotData
-        if (!readingsRes.error && Array.isArray(readingsRes.data)) {
-          const allGhs = Object.values(acc.greenhouses || {}).filter(g => g && !g._deleted);
-          const fallbackGhId = allGhs[0]?.id || null;
-          const byIdReading = new Map();
-          Object.values(acc.readings || {}).forEach(r => {
-            if (r && !r._deleted) byIdReading.set(deterministicUuid(ctx.farmId, 'sensor_readings', r.id), r);
-          });
-
-          const sortedOldestFirst = readingsRes.data.slice().reverse();
-          sortedOldestFirst.forEach(sr => {
-            const matchedGhId = (sr.zone_id && findLocalGhIdByZoneUuid(sr.zone_id)) || fallbackGhId;
-            if (!matchedGhId) return;
-            const atMs = Date.parse(sr.recorded_at) || Date.now();
-            const metrics = {};
-            if (sr.air_temp != null) metrics.temp = +sr.air_temp;
-            if (sr.humidity != null) metrics.hum = +sr.humidity;
-            if (sr.water_temp != null) metrics.wt = +sr.water_temp;
-            if (sr.ph != null) metrics.ph = +sr.ph;
-            if (sr.ec != null) metrics.ec = +sr.ec;
-            if (sr.water_level_pct != null) metrics.res = +sr.water_level_pct;
-
-            if (!byIdReading.has(sr.id)) {
-              const rDoc = {
-                id: sr.id,
-                ghId: matchedGhId,
-                at: atMs,
-                by: sr.device_id ? 'Sensor node' : 'Supabase',
-                ...metrics,
-              };
-              acc.readings[sr.id] = rDoc;
-              changed = true;
-            }
-            if (Object.keys(metrics).length && global.HydrobotData) {
-              global.HydrobotData.ingestSensorReading(matchedGhId, metrics, {
-                at: atMs,
-                source: sr.device_id ? 'sensor' : 'manual',
-              });
-            }
-          });
-        }
-
-        // 4. Crop batches
-        if (!batchesRes.error && Array.isArray(batchesRes.data)) {
-          const byUuidBatch = new Map();
-          Object.values(acc.batches || {}).forEach(b => {
-            if (b && !b._deleted) byUuidBatch.set(deterministicUuid(ctx.farmId, 'crop_batches', b.id), b);
-          });
-          batchesRes.data.forEach(cb => {
-            knownSyncedBatches.add(cb.id);
-            const localBatch = byUuidBatch.get(cb.id);
-            if (!localBatch) {
-              acc.batches[cb.id] = {
-                id: cb.id,
-                crop: cb.crop_name || 'Crop',
-                variety: cb.variety || '',
-                ghId: (cb.zone_id && findLocalGhIdByZoneUuid(cb.zone_id)) || '',
-                zone: 'Z1',
-                plants: Number(cb.plant_count) || 0,
-                plantedOn: cb.planted_at || '',
-                expectedHarvest: cb.expected_harvest_at || '',
-                stage: mapDbToStage(cb.growth_stage),
-                health: cb.health_status === 'critical' ? 40 : cb.health_status === 'attention' ? 65 : 92,
-                estKg: 0,
-                notes: cb.notes || '',
-              };
-              changed = true;
-            } else {
-              const nextStage = mapDbToStage(cb.growth_stage);
-              if (localBatch.stage !== nextStage) { localBatch.stage = nextStage; changed = true; }
-              if (cb.plant_count != null && Number(localBatch.plants) !== Number(cb.plant_count)) {
-                localBatch.plants = Number(cb.plant_count) || 0;
-                changed = true;
-              }
-            }
-          });
-        }
-
-        // 5. Farmer tasks
-        if (!tasksRes.error && Array.isArray(tasksRes.data)) {
-          const byUuidTask = new Map();
-          Object.values(acc.tasks || {}).forEach(t => {
-            if (t && !t._deleted) byUuidTask.set(deterministicUuid(ctx.farmId, 'farmer_tasks', t.id), t);
-          });
-          tasksRes.data.forEach(ft => {
-            const localTask = byUuidTask.get(ft.id);
-            if (!localTask) {
-              const dObj = ft.due_at ? new Date(ft.due_at) : null;
-              acc.tasks[ft.id] = {
-                id: ft.id,
-                title: ft.title || 'Task',
-                notes: ft.description || '',
-                ghId: (ft.zone_id && findLocalGhIdByZoneUuid(ft.zone_id)) || '',
-                assignee: typeof global.currentUser === 'function' ? global.currentUser().name : 'Team',
-                priority: mapDbToPriority(ft.priority),
-                status: mapDbToTaskStatus(ft.status),
-                due: dObj ? dObj.toISOString().slice(0, 10) : '',
-                time: dObj ? dObj.toISOString().slice(11, 16) : '09:00',
-              };
-              changed = true;
-            } else {
-              const mappedStatus = mapDbToTaskStatus(ft.status);
-              if (localTask.status !== mappedStatus) {
-                localTask.status = mappedStatus;
-                changed = true;
-              }
-            }
-          });
-        }
-
-        // 6. Inventory items
-        if (!invRes.error && Array.isArray(invRes.data)) {
-          const byUuidInv = new Map();
-          Object.values(acc.inventory || {}).forEach(i => {
-            if (i && !i._deleted) byUuidInv.set(deterministicUuid(ctx.farmId, 'inventory_items', i.id), i);
-          });
-          invRes.data.forEach(ii => {
-            const localInv = byUuidInv.get(ii.id);
-            if (!localInv) {
-              acc.inventory[ii.id] = {
-                id: ii.id,
-                name: ii.name || 'Item',
-                category: mapDbToCategory(ii.category),
-                qty: Number(ii.quantity) || 0,
-                unit: ii.unit || 'units',
-                threshold: Number(ii.reorder_threshold) || 0,
-                supplier: '',
-              };
-              changed = true;
-            } else if (ii.quantity != null && Number(localInv.qty) !== Number(ii.quantity)) {
-              localInv.qty = Number(ii.quantity) || 0;
-              changed = true;
-            }
-          });
-        }
-
-        // 7. Harvest logs
-        if (!harvestsRes.error && Array.isArray(harvestsRes.data)) {
-          const byUuidHarv = new Map();
-          Object.values(acc.harvests || {}).forEach(h => {
-            if (h && !h._deleted) byUuidHarv.set(deterministicUuid(ctx.farmId, 'harvest_logs', h.id), h);
-          });
-          harvestsRes.data.forEach(hl => {
-            if (!byUuidHarv.has(hl.id)) {
-              acc.harvests[hl.id] = {
-                id: hl.id,
-                batchId: (hl.batch_id && findLocalBatchIdByBatchUuid(hl.batch_id)) || '',
-                crop: hl.crop_name || 'Crop',
-                ghId: (hl.zone_id && findLocalGhIdByZoneUuid(hl.zone_id)) || '',
-                date: hl.harvested_at ? String(hl.harvested_at).slice(0, 10) : '',
-                estKg: Number(hl.weight_kg) || 0,
-                actualKg: Number(hl.weight_kg) || 0,
-                grade: hl.quality_grade || 'A',
-                revenue: Number(hl.revenue_qar) || 0,
-              };
-              changed = true;
-            }
-          });
-        }
-
-        // 8. Alerts (merge ESP32 / manual Supabase alerts + status changes from pager)
-        if (!alertsRes.error && Array.isArray(alertsRes.data)) {
-          const derivedAlerts = typeof global.alerts === 'function' ? global.alerts().filter(a => !a._fromSupabase) : [];
-          const derivedByUuid = new Map(derivedAlerts.map(a => [deterministicUuid(ctx.farmId, 'alerts', a.id), a]));
-          const nextExternal = [];
-
-          alertsRes.data.forEach(row => {
-            const matchedDerived = derivedByUuid.get(row.id);
-            if (matchedDerived) {
-              const targetState = row.status === 'resolved' ? 'resolved' : row.is_muted ? 'acknowledged' : 'new';
-              const curLocal = acc.alerts[matchedDerived.id]?.status || 'new';
-              if (curLocal !== targetState && (row.is_muted || row.status === 'resolved')) {
-                acc.alerts[matchedDerived.id] = { id: matchedDerived.id, status: targetState, updatedBy: 'Supabase' };
-                changed = true;
-              }
-              return;
-            }
-            const ghId = row.zone_id ? findLocalGhIdByZoneUuid(row.zone_id) : null;
-            const ghLabel = ghId && typeof global.ghName === 'function' ? global.ghName(ghId) : null;
-            const createdMs = Date.parse(row.created_at) || Date.now();
-            const ageMin = Math.max(1, Math.round((Date.now() - createdMs) / 60000));
-            const state = row.status === 'resolved' ? 'resolved' : row.is_muted ? 'acknowledged' : 'new';
-            nextExternal.push({
-              id: row.id,
-              _sbId: row.id,
-              _fromSupabase: true,
-              sev: row.severity === 'critical' ? 'crit' : 'warn',
-              kind: row.status === 'escalated' ? 'Escalated alert' : 'Supabase alert',
-              icon: 'alert',
-              title: row.metric_label || 'System alert',
-              detail: `${ghLabel ? ghLabel + ' · ' : ''}Synced from Supabase${row.snoozed_until ? ' · Snoozed' : ''}.`,
-              link: ghId ? '#' + ghId : '#alerts',
-              linkLabel: ghLabel ? 'Open ' + ghLabel : 'Open alerts',
-              age: ageMin,
-              state,
-              stateBy: row.is_muted ? 'Pager / Supabase' : undefined,
-            });
-          });
-          externalAlerts = nextExternal;
-          changed = true;
-        }
-
-        if (changed) {
+        if (res && res.changed) {
           global.LiveGardenUI?.updateInPlace?.();
           global.scheduleRender?.();
         }
@@ -1053,6 +1120,8 @@
     syncDerivedAlerts,
     scheduleDerivedAlertsSync,
     pushAllLocalToSupabase,
+    prefetchTables,
+    applyPrefetchedTables,
     pullAll,
     flush: () => writeChain,
     subscribeRealtime,
