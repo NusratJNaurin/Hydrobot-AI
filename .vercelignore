@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.git
+.vercel
+_archive
+data
+src
+*.sql
+node_modules

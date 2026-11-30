@@ -434,6 +434,13 @@ function serveStatic(req, res, pathname) {
     return sendJson(res, 400, { error: 'Malformed path.' });
   }
 
+  if (decoded.includes('\0')) {
+    return sendJson(res, 400, { error: 'Malformed path.' });
+  }
+  if (decoded.includes('\\')) {
+    return sendJson(res, 403, { error: 'Forbidden.' });
+  }
+
   const requested = decoded === '/' ? '/index.html' : decoded;
   const segments = requested.split('/').filter(Boolean);
   if (segments.some(seg => seg.startsWith('.') || seg === '..')) {
@@ -465,8 +472,13 @@ function serveStatic(req, res, pathname) {
         : (MIME_TYPES[ext] || 'application/octet-stream');
       res.writeHead(200, applySecurityHeaders({
         'Content-Type': contentType,
+        'Content-Length': stats.size,
         ...extra,
       }));
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
       fs.createReadStream(real).pipe(res);
     });
   });
@@ -873,7 +885,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 404, { error: 'API endpoint not found.', code: 'not_found' });
   }
 
-  if (req.method === 'GET') return serveStatic(req, res, url.pathname);
+  if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res, url.pathname);
   sendJson(res, 405, { error: 'Method not allowed.' });
 });
 
