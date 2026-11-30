@@ -223,12 +223,32 @@ function loadStateStore() {
   return stateCache;
 }
 
+let stateWriteRunning = false;
+let stateWriteQueued = false;
+async function flushStateStoreToDisk() {
+  if (stateWriteRunning) {
+    stateWriteQueued = true;
+    return;
+  }
+  stateWriteRunning = true;
+  try {
+    do {
+      stateWriteQueued = false;
+      const store = loadStateStore();
+      await fs.promises.mkdir(STATE_DATA_DIR, { recursive: true });
+      const tmpFile = path.join(STATE_DATA_DIR, `farm-state.${process.pid}.${Date.now()}.tmp`);
+      await fs.promises.writeFile(tmpFile, JSON.stringify(store), 'utf8');
+      await fs.promises.rename(tmpFile, STATE_DATA_FILE);
+    } while (stateWriteQueued);
+  } catch (e) {
+    console.warn('[farm-state] Async save warning:', e?.message || e);
+  } finally {
+    stateWriteRunning = false;
+  }
+}
+
 function saveStateStore() {
-  const store = loadStateStore();
-  fs.mkdirSync(STATE_DATA_DIR, { recursive: true });
-  const tmpFile = path.join(STATE_DATA_DIR, `farm-state.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmpFile, JSON.stringify(store), 'utf8');
-  fs.renameSync(tmpFile, STATE_DATA_FILE);
+  void flushStateStoreToDisk();
 }
 
 function getScopeBucket(farmId, mode, authInfo = null) {
@@ -370,19 +390,39 @@ function loadDemoStore() {
   return demoCache;
 }
 
-function saveDemoStore() {
-  const store = loadDemoStore();
-  const keys = Object.keys(store.sessions);
-  if (keys.length > MAX_STORED_DEMO_SESSIONS) {
-    keys
-      .sort((a, b) => (store.sessions[a]?.updatedAt || 0) - (store.sessions[b]?.updatedAt || 0))
-      .slice(0, keys.length - MAX_STORED_DEMO_SESSIONS)
-      .forEach(k => { delete store.sessions[k]; });
+let demoWriteRunning = false;
+let demoWriteQueued = false;
+async function flushDemoStoreToDisk() {
+  if (demoWriteRunning) {
+    demoWriteQueued = true;
+    return;
   }
-  fs.mkdirSync(STATE_DATA_DIR, { recursive: true });
-  const tmpFile = path.join(STATE_DATA_DIR, `demo-sessions.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmpFile, JSON.stringify(store), 'utf8');
-  fs.renameSync(tmpFile, DEMO_STATE_FILE);
+  demoWriteRunning = true;
+  try {
+    do {
+      demoWriteQueued = false;
+      const store = loadDemoStore();
+      const keys = Object.keys(store.sessions);
+      if (keys.length > MAX_STORED_DEMO_SESSIONS) {
+        keys
+          .sort((a, b) => (store.sessions[a]?.updatedAt || 0) - (store.sessions[b]?.updatedAt || 0))
+          .slice(0, keys.length - MAX_STORED_DEMO_SESSIONS)
+          .forEach(k => { delete store.sessions[k]; });
+      }
+      await fs.promises.mkdir(STATE_DATA_DIR, { recursive: true });
+      const tmpFile = path.join(STATE_DATA_DIR, `demo-sessions.${process.pid}.${Date.now()}.tmp`);
+      await fs.promises.writeFile(tmpFile, JSON.stringify(store), 'utf8');
+      await fs.promises.rename(tmpFile, DEMO_STATE_FILE);
+    } while (demoWriteQueued);
+  } catch (e) {
+    console.warn('[demo-sessions] Async save warning:', e?.message || e);
+  } finally {
+    demoWriteRunning = false;
+  }
+}
+
+function saveDemoStore() {
+  void flushDemoStoreToDisk();
 }
 
 function createEmptyDemoBucket() {
@@ -472,6 +512,21 @@ function verifySameOrigin(req) {
   return originHost === hostHeader;
 }
 
+const TOKEN_VERIFY_CACHE_TTL_MS = 60 * 1000;
+const TOKEN_VERIFY_CACHE_MAX = 256;
+const tokenVerifyCache = new Map();
+
+function readJwtExpMs(token) {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return 0;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    return Number.isFinite(Number(payload?.exp)) ? Number(payload.exp) * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
 async function verifySupabaseAuthIfConfigured(req) {
   loadEnv();
   const sbUrl = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
@@ -485,6 +540,14 @@ async function verifySupabaseAuthIfConfigured(req) {
     throw Object.assign(new Error('Authentication required.'), { status: 401, code: 'unauthorized' });
   }
   const token = match[1];
+  const now = Date.now();
+  const cacheKey = crypto.createHash('sha256').update(token).digest('hex');
+  const cached = tokenVerifyCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return { enforced: true, userId: cached.userId };
+  }
+  if (cached) tokenVerifyCache.delete(cacheKey);
+
   const resp = await fetch(`${sbUrl}/auth/v1/user`, {
     method: 'GET',
     headers: {
@@ -498,6 +561,17 @@ async function verifySupabaseAuthIfConfigured(req) {
   const user = await resp.json().catch(() => null);
   if (!user || !user.id) {
     throw Object.assign(new Error('Invalid user session.'), { status: 401, code: 'unauthorized' });
+  }
+
+  const jwtExpMs = readJwtExpMs(token);
+  const ttlUntil = now + TOKEN_VERIFY_CACHE_TTL_MS;
+  const expiresAt = jwtExpMs > now ? Math.min(ttlUntil, jwtExpMs) : ttlUntil;
+  if (expiresAt > now) {
+    if (tokenVerifyCache.size >= TOKEN_VERIFY_CACHE_MAX) {
+      const oldestKey = tokenVerifyCache.keys().next().value;
+      if (oldestKey) tokenVerifyCache.delete(oldestKey);
+    }
+    tokenVerifyCache.set(cacheKey, { userId: user.id, expiresAt });
   }
   return { enforced: true, userId: user.id };
 }

@@ -139,6 +139,7 @@ const SENSORS = [
 ];
 const sensorDef = k => SENSORS.find(s => s.k === k);
 const FALLBACK_TARGETS = { temp: [18, 25], hum: [55, 75], co2: [600, 1200], wt: [18, 22], ph: [5.5, 6.5], ec: [0.8, 2.5], res: [40, 100] };
+window.FALLBACK_TARGETS = FALLBACK_TARGETS;
 const DEFAULT_TARGETS = {
   'gh-a': { temp: [18, 24], hum: [55, 75], co2: [600, 1200], wt: [18, 22], ph: [5.6, 6.2], ec: [0.8, 1.4], res: [40, 100] },
   'gh-b': { temp: [20, 27], hum: [55, 75], co2: [600, 1200], wt: [18, 23], ph: [5.8, 6.5], ec: [2.4, 3.5], res: [40, 100] },
@@ -291,6 +292,7 @@ purgeLegacyLocalStorage();
 
 const isDemoAppMode = () => typeof AuthState !== 'undefined' && AuthState.appMode === 'demo';
 const isAccountAppMode = () => typeof AuthState !== 'undefined' && AuthState.appMode === 'account';
+window.isAccountAppMode = isAccountAppMode;
 
 const Store = {
   mode: 'idle',
@@ -339,8 +341,8 @@ const Store = {
   },
   async init() {
     if (!this._inited) {
-      this.resetCollections(this.demoData);
-      this.resetCollections(this.accountData);
+      if (!Object.keys(this.demoData || {}).length) this.resetCollections(this.demoData);
+      if (!Object.keys(this.accountData || {}).length) this.resetCollections(this.accountData);
       this.setupSyncListeners();
       this._inited = true;
     }
@@ -349,6 +351,7 @@ const Store = {
     }
   },
   async loadActiveMode() {
+    this.setupSyncListeners();
     if (isAccountAppMode()) {
       this.mode = 'loading';
       const ok = await this.loadAccountFromBackend();
@@ -477,6 +480,56 @@ const Store = {
           });
         }
       }
+
+      // Migrate legacy pre-UUID 'riverside' records into the user's Supabase UUID farm scope if empty
+      const scopedFarmId = this.scopeFarmId();
+      if (isUuid(scopedFarmId)) {
+        const hasAnyLocal = ['greenhouses', 'batches', 'tasks', 'inventory', 'harvests', 'readings', 'orders', 'expenses', 'crops']
+          .some(c => Object.keys(this.accountData[c] || {}).length > 0);
+        if (!hasAnyLocal) {
+          try {
+            const legacyRes = await fetch('/api/farm-state?mode=live&farmId=riverside', {
+              method: 'GET',
+              cache: 'no-store',
+              headers: this.authHeaders(),
+            });
+            if (legacyRes.ok) {
+              const legacyData = await legacyRes.json().catch(() => null);
+              const legacyCols = legacyData?.collections || {};
+              const hasLegacy = ['greenhouses', 'batches', 'tasks', 'inventory', 'harvests', 'readings', 'orders', 'expenses', 'crops']
+                .some(c => Object.keys(legacyCols[c] || {}).length > 0);
+              if (hasLegacy) {
+                const mergeRes = await fetch('/api/farm-state', {
+                  method: 'PUT',
+                  headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                  body: JSON.stringify({ mode: 'live', farmId: scopedFarmId, op: 'merge', collections: legacyCols }),
+                });
+                if (mergeRes.ok) {
+                  const mergeOut = await mergeRes.json().catch(() => null);
+                  COLS.forEach(c => { this.accountData[c] = JSON.parse(JSON.stringify(legacyCols[c] || {})); });
+                  if (mergeOut?.revision) this.rev.account = Number(mergeOut.revision);
+                  const tombstones = {};
+                  Object.entries(legacyCols).forEach(([c, map]) => {
+                    if (!map || typeof map !== 'object') return;
+                    tombstones[c] = {};
+                    Object.keys(map).forEach(id => { tombstones[c][id] = { id, _deleted: true }; });
+                  });
+                  await fetch('/api/farm-state', {
+                    method: 'PUT',
+                    headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ mode: 'live', farmId: 'riverside', op: 'merge', collections: tombstones }),
+                  }).catch(() => {});
+                }
+              }
+            }
+          } catch {}
+        }
+        if (window.SupabaseSync) {
+          await window.SupabaseSync.pullAll({ pushLocalFirst: true });
+          window.SupabaseSync.subscribeRealtime(scopedFarmId);
+        }
+      }
+
       this.syncError = null;
       this.error = null;
       return true;
@@ -499,19 +552,27 @@ const Store = {
       if (!AuthState.session) return;
       try {
         const res = await this.fetchAccountState(this.rev.account);
-        if (!res || res.unavailable || res.unchanged) return;
-        COLS.forEach(c => { this.accountData[c] = res.collections?.[c] || {}; });
-        this.rev.account = Number(res.revision) || this.rev.account;
-        if (window.HydrobotData) {
-          window.HydrobotData.hydrateLiveData({
-            telemetry: res.telemetry || {},
-            telemetryHistory: res.telemetryHistory || {},
-            resourceSeries: res.resourceSeries || [],
-          });
+        if (res && !res.unavailable && !res.unchanged) {
+          COLS.forEach(c => { this.accountData[c] = res.collections?.[c] || {}; });
+          this.rev.account = Number(res.revision) || this.rev.account;
+          if (window.HydrobotData) {
+            window.HydrobotData.hydrateLiveData({
+              telemetry: res.telemetry || {},
+              telemetryHistory: res.telemetryHistory || {},
+              resourceSeries: res.resourceSeries || [],
+            });
+          }
+          this.syncError = null;
+          window.LiveGardenUI?.updateInPlace?.();
+          scheduleRender();
         }
-        this.syncError = null;
-        window.LiveGardenUI?.updateInPlace?.();
-        scheduleRender();
+        if (window.SupabaseSync) {
+          const now = Date.now();
+          if (!this._lastSbPullAt || now - this._lastSbPullAt >= 30000) {
+            this._lastSbPullAt = now;
+            await window.SupabaseSync.pullAll({ pushLocalFirst: false });
+          }
+        }
       } catch (e) {
         if (e?.status !== 401 && e?.status !== 429) {
           this.syncError = e?.message || 'Background sync interrupted.';
@@ -632,6 +693,11 @@ const Store = {
       if (!res.ok) throw new Error(out?.error || 'Could not save to server.');
       if (out?.revision) this.rev.account = Number(out.revision);
       this.syncError = null;
+      if (window.SupabaseSync) {
+        void window.SupabaseSync.syncPut(col, clean).catch(err => {
+          console.warn(`Background Supabase syncPut(${col}) warning:`, err?.message || err);
+        });
+      }
       if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col, id: doc.id, mode: 'account' });
     } catch (e) {
       const copy = { ...this.accountData[col] };
@@ -691,6 +757,11 @@ const Store = {
       const out = await res.json().catch(() => null);
       if (!res.ok) throw new Error(out?.error || 'Could not remove record on server.');
       if (out?.revision) this.rev.account = Number(out.revision);
+      if (window.SupabaseSync) {
+        void window.SupabaseSync.syncRemove(col, id).catch(err => {
+          console.warn(`Background Supabase syncRemove(${col}) warning:`, err?.message || err);
+        });
+      }
       if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col, id, mode: 'account' });
     } catch (e) {
       if (prev) this.accountData[col] = { ...this.accountData[col], [id]: prev };
@@ -715,6 +786,11 @@ const Store = {
       const out = await res.json().catch(() => null);
       if (!res.ok) throw new Error(out?.error || 'Could not save telemetry.');
       if (out?.revision) this.rev.account = Number(out.revision);
+      if (window.SupabaseSync) {
+        void window.SupabaseSync.syncTelemetry(ghId, metrics, meta.at || Date.now()).catch(err => {
+          console.warn('Background Supabase telemetry sync warning:', err?.message || err);
+        });
+      }
     }
     if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col: 'telemetry', id: ghId, mode: 'account' });
     window.LiveGardenUI?.updateInPlace?.();
@@ -773,6 +849,7 @@ const Store = {
     scheduleRender();
   },
 };
+window.Store = Store;
 Store.resetCollections(Store.demoData);
 Store.resetCollections(Store.accountData);
 async function withRetry(fn) {
@@ -1001,6 +1078,12 @@ function alerts() {
   tasks().filter(isOverdue).forEach(t => list.push({ id: `task-${t.id}`, sev: t.priority === 'High' ? 'crit' : 'warn', kind: 'Overdue task', icon: 'clipboard', title: `Overdue: ${t.title}`, detail: `Assigned to ${t.assignee}, ${ghName(t.ghId)}. Was due ${fmtD(t.due)} at ${fmtT(t.time)}.`, action: { act: 'task-edit', id: t.id, label: 'Open task' }, age: Math.round((Date.now() - parseD(t.due).getTime() - timeMs(t.time)) / 60000) }));
   const state = Store.data.alerts || {};
   list.forEach(a => { a.state = state[a.id]?.status || 'new'; a.stateBy = state[a.id]?.updatedBy; });
+  if (isAccountAppMode() && window.SupabaseSync) {
+    window.SupabaseSync.getExternalAlerts().forEach(ext => {
+      const ov = state[ext.id];
+      list.push(ov ? { ...ext, state: ov.status || ext.state, stateBy: ov.updatedBy || ext.stateBy } : ext);
+    });
+  }
   const sevRank = { crit: 0, warn: 1 };
   return list.sort((a, b) => (a.state === 'acknowledged') - (b.state === 'acknowledged') || sevRank[a.sev] - sevRank[b.sev] || a.age - b.age);
 }
@@ -1167,6 +1250,7 @@ async function loadRuntimeConfigAndInitSupabase() {
     }
   }
 
+  window.sbClient = sbClient;
   AuthState.isDemoAuth = !isSupabaseConfigured;
 }
 
@@ -1186,6 +1270,7 @@ const AuthState = {
   successMsg: '',
   isDemoAuth: true
 };
+window.AuthState = AuthState;
 
 function resetSensitiveStateOnSignOut(opts = {}) {
   const preserveAuthView = Boolean(opts && opts.preserveAuthView);
@@ -1215,6 +1300,7 @@ function resetSensitiveStateOnSignOut(opts = {}) {
   ui.saleF = '';
   Store.resetCollections(Store.accountData);
   Store.rev.account = -1;
+  window.SupabaseSync?.reset?.();
   purgeLegacyLocalStorage();
   if (!keepDemoMode) {
     window.HydrobotData?.clearAllLiveData?.();
@@ -1469,18 +1555,27 @@ function subscribeEquipmentCommandsRealtime() {
   }
 }
 
+let activateAccountInFlight = null;
 async function activateAccountSession() {
-  AuthState.appMode = 'account';
-  try { sessionStorage.removeItem(DEMO_SESSION_FLAG); } catch {}
-  ui.chat = [];
-  ui.disease = null;
-  ui.nutGh = '';
-  ui.farm = 'riverside';
-  window.HydrobotData?.setMode?.('live');
-  await loadUserFarms();
-  if (isAccountAppMode() && Store.mode !== 'backend') {
-    await Store.loadActiveMode();
-  }
+  if (activateAccountInFlight) return activateAccountInFlight;
+  activateAccountInFlight = (async () => {
+    try {
+      AuthState.appMode = 'account';
+      try { sessionStorage.removeItem(DEMO_SESSION_FLAG); } catch {}
+      ui.chat = [];
+      ui.disease = null;
+      ui.nutGh = '';
+      ui.farm = 'riverside';
+      window.HydrobotData?.setMode?.('live');
+      await loadUserFarms();
+      if (isAccountAppMode() && Store.mode !== 'backend') {
+        await Store.loadActiveMode();
+      }
+    } finally {
+      activateAccountInFlight = null;
+    }
+  })();
+  return activateAccountInFlight;
 }
 
 async function enterDemoMode() {
@@ -1549,8 +1644,19 @@ async function loadUserFarms() {
     if (farmsRes.error) throw farmsRes.error;
     if (membersRes.error) throw membersRes.error;
     AuthState.error = '';
-    const farmsRows = Array.isArray(farmsRes.data) ? farmsRes.data : [];
-    const memberRows = Array.isArray(membersRes.data) ? membersRes.data : [];
+    let farmsRows = Array.isArray(farmsRes.data) ? farmsRes.data : [];
+    let memberRows = Array.isArray(membersRes.data) ? membersRes.data : [];
+    if (farmsRows.length === 0 && isAccountAppMode() && window.SupabaseSync) {
+      const createdFarmId = await window.SupabaseSync.ensureDefaultFarm(sbClient, AuthState.user);
+      if (createdFarmId) {
+        const [f2, m2] = await Promise.all([
+          sbClient.from('farms').select('id, name, location'),
+          sbClient.from('farm_members').select('farm_id, user_id, role'),
+        ]);
+        if (!f2.error && Array.isArray(f2.data)) farmsRows = f2.data;
+        if (!m2.error && Array.isArray(m2.data)) memberRows = m2.data;
+      }
+    }
     AuthState.farmMembers = memberRows;
     const myRolesByFarm = new Map(
       memberRows
@@ -2921,9 +3027,14 @@ function vAlerts() {
   const all = alerts(), shown = all.filter(a => ui.showResolved || a.state !== 'resolved');
   const act = all.filter(a => a.state !== 'resolved');
   const live = isLiveMode();
+  const devs = isAccountAppMode() && window.SupabaseSync ? window.SupabaseSync.getDevices() : [];
+  const devStrip = devs.length
+    ? card('Connected hardware & pagers', `<div class="tbl-wrap"><table><thead><tr><th>Device</th><th>Type</th><th>Zone</th><th>Status</th><th>Last heartbeat</th></tr></thead><tbody>${devs.map(d => `<tr><td class="mono"><b>${esc(d.device_code)}</b></td><td>${esc(d.device_type)}</td><td>${esc((d._localGhId || d.zone_id) ? ghName(d._localGhId || d.zone_id) : 'All zones')}</td><td><span class="badge ${d.status === 'online' ? 'b-ok' : 'b-warn'}">${esc(d.status || 'offline')}</span></td><td class="small muted">${d.last_heartbeat_at ? fmtDT(d.last_heartbeat_at) : 'Never'}</td></tr>`).join('')}</tbody></table></div>`, { sub: 'Synced from Supabase devices' })
+    : '';
   return `${pageHead('Smart Alerts', 'Prioritized issues from sensors, crop observations, inventory and tasks. Critical first.', `${dataModeTag()}<label class="split" style="font-weight:600"><input type="checkbox" id="showResolved" ${ui.showResolved ? 'checked' : ''} style="width:18px;height:18px"> Show resolved</label>`)}
   <div class="stats">${[['Critical', act.filter(a => a.sev === 'crit').length], ['Attention', act.filter(a => a.sev === 'warn').length], ['Acknowledged', act.filter(a => a.state === 'acknowledged').length], ['Resolved', all.filter(a => a.state === 'resolved').length]].map(([l, v]) => `<div class="pill-stat"><b>${v}</b><span>${l}</span></div>`).join('')}</div>
-  <div class="notice">${ic('info')}<div>${live ? 'Real Account active: sensor alerts trigger from connected sensors and manual meter logs checked against each greenhouse’s target ranges.' : 'Sensor alerts come from demo readings checked against each greenhouse\'s target ranges.'} Push notifications by SMS or email need a messaging integration that is not connected.</div></div>
+  <div class="notice">${ic('info')}<div>${live ? 'Real Account active: sensor alerts trigger from connected sensors and manual meter logs checked against each greenhouse’s target ranges, and sync live with Supabase.' : 'Sensor alerts come from demo readings checked against each greenhouse\'s target ranges.'} Push notifications by SMS or email need a messaging integration that is not connected.</div></div>
+  ${devStrip}
   ${card('Alert feed', alertFeed(shown, true), { sub: `${shown.length} alerts` })}`;
 }
 async function setAlert(id, status) {
