@@ -750,10 +750,17 @@ const Store = {
       const copy = { ...this.demoData[col] };
       delete copy[id];
       this.demoData[col] = copy;
-      if (col === 'greenhouses' && this.demoData.targets && id in this.demoData.targets) {
-        const tCopy = { ...this.demoData.targets };
-        delete tCopy[id];
-        this.demoData.targets = tCopy;
+      if (col === 'greenhouses') {
+        if (this.demoData.targets && id in this.demoData.targets) {
+          const tCopy = { ...this.demoData.targets };
+          delete tCopy[id];
+          this.demoData.targets = tCopy;
+        }
+        if (this.demoData.alerts) {
+          const aCopy = { ...this.demoData.alerts };
+          Object.keys(aCopy).forEach(k => { if (k.startsWith(`sensor-${id}-`)) delete aCopy[k]; });
+          this.demoData.alerts = aCopy;
+        }
       }
       const entryKey = `${col}:${id}`;
       const createdKeys = (Array.isArray(this.demoMeta?.createdKeys) ? this.demoMeta.createdKeys : []).filter(k => k !== entryKey);
@@ -774,13 +781,36 @@ const Store = {
     if (!isAccountAppMode() || !AuthState.session?.access_token) return;
     const prev = this.accountData[col][id];
     const prevTarget = col === 'greenhouses' ? this.accountData.targets?.[id] : undefined;
+    const prevAlerts = col === 'greenhouses' ? { ...(this.accountData.alerts || {}) } : null;
+    const removedAlertIds = [];
     const copy = { ...this.accountData[col] };
     delete copy[id];
     this.accountData[col] = copy;
-    if (col === 'greenhouses' && this.accountData.targets && id in this.accountData.targets) {
-      const tCopy = { ...this.accountData.targets };
-      delete tCopy[id];
-      this.accountData.targets = tCopy;
+    if (col === 'greenhouses') {
+      if (this.accountData.targets && id in this.accountData.targets) {
+        const tCopy = { ...this.accountData.targets };
+        delete tCopy[id];
+        this.accountData.targets = tCopy;
+      }
+      if (this.accountData.alerts) {
+        const ghAlertIds = new Set();
+        Object.values(this.accountData.batches || {}).forEach(b => {
+          if (b && b.ghId === id) {
+            (b.observations || []).forEach((_, i) => ghAlertIds.add(`disease-${b.id}-${i}`));
+          }
+        });
+        Object.values(this.accountData.tasks || {}).forEach(t => {
+          if (t && t.ghId === id) ghAlertIds.add(`task-${t.id}`);
+        });
+        const aCopy = { ...this.accountData.alerts };
+        Object.keys(aCopy).forEach(k => {
+          if (k.startsWith(`sensor-${id}-`) || ghAlertIds.has(k)) {
+            delete aCopy[k];
+            removedAlertIds.push(k);
+          }
+        });
+        this.accountData.alerts = aCopy;
+      }
     }
     _alertsFrameCache = null;
     try {
@@ -791,6 +821,16 @@ const Store = {
         col,
         id,
       }, 'Could not remove record on server.');
+      if (removedOnBackend && removedAlertIds.length) {
+        const tombstones = { alerts: {} };
+        removedAlertIds.forEach(aid => { tombstones.alerts[aid] = { id: aid, _deleted: true }; });
+        void this.postBackendState('/api/farm-state', {
+          mode: 'live',
+          farmId: this.scopeFarmId(),
+          op: 'merge',
+          collections: tombstones,
+        }, '').catch(() => {});
+      }
       if (window.SupabaseSync) {
         if (!removedOnBackend && this.canDirectSupabase()) {
           await window.SupabaseSync.syncRemove(col, id, { throwOnError: true });
@@ -808,6 +848,9 @@ const Store = {
       if (prev) this.accountData[col] = { ...this.accountData[col], [id]: prev };
       if (col === 'greenhouses' && prevTarget) {
         this.accountData.targets = { ...this.accountData.targets, [id]: prevTarget };
+      }
+      if (col === 'greenhouses' && prevAlerts) {
+        this.accountData.alerts = prevAlerts;
       }
       _alertsFrameCache = null;
       throw e;
@@ -1119,17 +1162,19 @@ function alerts() {
       const age = !live ? (READ_AT[g.id] ?? 1) : (metricAt ? Math.max(1, Math.round((Date.now() - metricAt) / 60000)) : 1);
       const triggeredAt = !live ? (Date.now() - age * 60000) : (metricAt || null);
       const detailPrefix = s.k === 'res' ? 'Reservoir reading' : 'Reading';
-      list.push({ id: `sensor-${g.id}-${s.k}`, sev: st, kind: s.k === 'res' ? 'Water level' : s.k === 'temp' ? 'Temperature' : 'Sensor', icon: s.icon, title,
+      list.push({ id: `sensor-${g.id}-${s.k}`, ghId: g.id, sev: st, kind: s.k === 'res' ? 'Water level' : s.k === 'temp' ? 'Temperature' : 'Sensor', icon: s.icon, title,
         detail: `${detailPrefix} ${num(r[s.k], s.dec)}${s.unit ? ' ' + s.unit : ''}, target ${t[s.k][0]}–${t[s.k][1]}${s.unit ? ' ' + s.unit : ''}. ${srcLabel}`, link: '#' + g.id, linkLabel: 'Open ' + g.name, age, triggeredAt });
     });
   });
   batches().forEach(b => (b.observations || []).forEach((o, i) => {
-    if (o.flag && b.stage !== 'Harvested' && daysFrom(o.date) >= -14) list.push({ id: `disease-${b.id}-${i}`, sev: 'crit', kind: 'Suspected disease', icon: 'scan', title: `${o.flag} reported in ${b.id} (${cropDef(b.crop).label})`, detail: `${ghName(b.ghId)}, zone ${b.zone}: “${o.note}” — ${o.by}, ${fmtD(o.date)}.`, action: { act: 'batch', id: b.id, label: 'View batch' }, age: -daysFrom(o.date) * 1440, triggeredAt: parseD(o.date).getTime() });
+    if (b.ghId && !ghById(b.ghId)) return;
+    if (o.flag && b.stage !== 'Harvested' && daysFrom(o.date) >= -14) list.push({ id: `disease-${b.id}-${i}`, ghId: b.ghId, sev: 'crit', kind: 'Suspected disease', icon: 'scan', title: `${o.flag} reported in ${b.id} (${cropDef(b.crop).label})`, detail: `${ghName(b.ghId)}, zone ${b.zone}: “${o.note}” — ${o.by}, ${fmtD(o.date)}.`, action: { act: 'batch', id: b.id, label: 'View batch' }, age: -daysFrom(o.date) * 1440, triggeredAt: parseD(o.date).getTime() });
   }));
   inventory().filter(i => Number(i.qty) < Number(i.threshold)).forEach(i => list.push({ id: `inv-${i.id}`, sev: Number(i.qty) < Number(i.threshold) * 0.5 ? 'crit' : 'warn', kind: 'Low inventory', icon: 'box', title: `${i.name} below reorder point`, detail: `${num(i.qty)} ${i.unit} on hand, reorder at ${num(i.threshold)} ${i.unit}. Supplier: ${i.supplier}.`, link: '#inventory', linkLabel: 'Open inventory', age: 600, triggeredAt: null }));
   tasks().filter(isOverdue).forEach(t => {
+    if (t.ghId && !ghById(t.ghId)) return;
     const dueMs = parseD(t.due).getTime() + timeMs(t.time);
-    list.push({ id: `task-${t.id}`, sev: t.priority === 'High' ? 'crit' : 'warn', kind: 'Overdue task', icon: 'clipboard', title: `Overdue: ${t.title}`, detail: `Assigned to ${t.assignee}, ${ghName(t.ghId)}. Was due ${fmtD(t.due)} at ${fmtT(t.time)}.`, action: { act: 'task-edit', id: t.id, label: 'Open task' }, age: Math.round((Date.now() - dueMs) / 60000), triggeredAt: dueMs });
+    list.push({ id: `task-${t.id}`, ghId: t.ghId, sev: t.priority === 'High' ? 'crit' : 'warn', kind: 'Overdue task', icon: 'clipboard', title: `Overdue: ${t.title}`, detail: `Assigned to ${t.assignee}, ${ghName(t.ghId)}. Was due ${fmtD(t.due)} at ${fmtT(t.time)}.`, action: { act: 'task-edit', id: t.id, label: 'Open task' }, age: Math.round((Date.now() - dueMs) / 60000), triggeredAt: dueMs });
   });
   const state = Store.data.alerts || {};
   list.forEach(a => { a.state = state[a.id]?.status || 'new'; a.stateBy = state[a.id]?.updatedBy; });

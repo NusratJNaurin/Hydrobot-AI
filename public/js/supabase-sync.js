@@ -431,8 +431,8 @@
       const isMuted = localState === 'acknowledged';
       const metricLabel = `${a.title}${a.detail ? ' · ' + a.detail : ''}`.slice(0, 240);
 
-      let ghId = null;
-      if (a.id.startsWith('sensor-')) {
+      let ghId = a.ghId || null;
+      if (!ghId && a.id.startsWith('sensor-')) {
         const m = a.id.match(/^sensor-(.+)-[^-]+$/);
         if (m) ghId = m[1];
       }
@@ -480,8 +480,49 @@
     }
   }
 
+  async function cleanupZoneAlerts(ctx, ghId, zoneUuid) {
+    try {
+      const derivedIds = new Set();
+      ['temp', 'hum', 'co2', 'wt', 'ph', 'ec', 'res'].forEach(k => {
+        derivedIds.add(deterministicUuid(ctx.farmId, 'alerts', `sensor-${ghId}-${k}`));
+      });
+      const acc = global.Store?.accountData || {};
+      Object.values(acc.batches || {}).forEach(b => {
+        if (!b || b.ghId !== ghId) return;
+        const obs = Array.isArray(b.observations) ? b.observations : [];
+        obs.forEach((o, i) => {
+          if (o && o.flag) derivedIds.add(deterministicUuid(ctx.farmId, 'alerts', `disease-${b.id}-${i}`));
+        });
+      });
+      Object.values(acc.tasks || {}).forEach(t => {
+        if (t && t.ghId === ghId) {
+          derivedIds.add(deterministicUuid(ctx.farmId, 'alerts', `task-${t.id}`));
+        }
+      });
+
+      const zoneAlertsRes = await ctx.sb
+        .from('alerts')
+        .select('id')
+        .eq('farm_id', ctx.farmId)
+        .eq('zone_id', zoneUuid);
+      const alertIdsToDelete = new Set(derivedIds);
+      if (!zoneAlertsRes.error && Array.isArray(zoneAlertsRes.data)) {
+        zoneAlertsRes.data.forEach(r => { if (r?.id) alertIdsToDelete.add(r.id); });
+      }
+
+      const idList = [...alertIdsToDelete];
+      if (idList.length) {
+        try {
+          await ctx.sb.from('alert_audit_logs').delete().in('alert_id', idList);
+        } catch {}
+        await ctx.sb.from('alerts').delete().eq('farm_id', ctx.farmId).in('id', idList);
+      }
+      await ctx.sb.from('alerts').delete().eq('farm_id', ctx.farmId).eq('zone_id', zoneUuid);
+    } catch {}
+  }
+
   async function detachZoneReferences(ctx, zoneUuid) {
-    const refTables = ['devices', 'crop_batches', 'farmer_tasks', 'harvest_logs', 'alerts', 'sensor_readings'];
+    const refTables = ['devices', 'crop_batches', 'farmer_tasks', 'harvest_logs', 'sensor_readings'];
     for (const t of refTables) {
       try {
         const upd = await ctx.sb
@@ -489,7 +530,7 @@
           .update({ zone_id: null })
           .eq('farm_id', ctx.farmId)
           .eq('zone_id', zoneUuid);
-        if (upd.error && (t === 'alerts' || t === 'sensor_readings')) {
+        if (upd.error && t === 'sensor_readings') {
           await ctx.sb
             .from(t)
             .delete()
@@ -639,6 +680,9 @@
       if (!table) return;
       try {
         const rowUuid = deterministicUuid(ctx.farmId, table, id);
+        if (table === 'zones') {
+          await cleanupZoneAlerts(ctx, id, rowUuid);
+        }
         let { error } = await ctx.sb.from(table).delete().eq('id', rowUuid).eq('farm_id', ctx.farmId);
         if (error && table === 'zones') {
           const msg = `${error.code || ''} ${error.message || ''} ${error.details || ''}`;
@@ -1030,6 +1074,9 @@
             acc.alerts[matchedDerived.id] = { id: matchedDerived.id, status: targetState, updatedBy: 'Supabase' };
             changed = true;
           }
+          return;
+        }
+        if (row.zone_id && !zoneUuidToLocal.has(row.zone_id)) {
           return;
         }
         const ghId = row.zone_id ? zoneUuidToLocal.get(row.zone_id) : null;
