@@ -1,7 +1,6 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const webpush = require('web-push');
 const { httpError, verifySameOrigin, createRateLimiter } = require('./_auth');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -191,9 +190,11 @@ async function handleSendAlertPush(req, res) {
     return sendJson(res, 200, { ok: true, skipped: true, reason: 'Resolved alert skipped.' });
   }
 
-  webpush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
-
   try {
+    const webpushModule = await import('web-push');
+    const webpush = webpushModule.default || webpushModule;
+    webpush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
+
     let subscriptions = await fetchMatchingSubscriptions(sbUrl, serviceRoleKey, { farmId, assignedUserId });
     // If assigned_user_id had no personal subscription, fall back to all farm members' subscriptions
     if (subscriptions.length === 0 && assignedUserId && farmId) {
