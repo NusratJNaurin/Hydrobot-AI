@@ -976,6 +976,14 @@
         const createdMs = Date.parse(row.created_at) || Date.now();
         const ageMin = Math.max(1, Math.round((Date.now() - createdMs) / 60000));
         const state = row.status === 'resolved' ? 'resolved' : row.is_muted ? 'acknowledged' : 'new';
+        const rawLabel = String(row.metric_label || 'System alert').trim();
+        const sepIdx = rawLabel.indexOf(' · ');
+        const parsedTitle = sepIdx > 0 ? rawLabel.slice(0, sepIdx).trim() : rawLabel;
+        const parsedDetail = sepIdx > 0 ? rawLabel.slice(sepIdx + 3).trim() : '';
+        const detailParts = [
+          parsedDetail,
+          `${ghLabel ? ghLabel + ' · ' : ''}Synced from Supabase${row.snoozed_until ? ' · Snoozed' : ''}.`,
+        ].filter(Boolean);
         nextExternal.push({
           id: row.id,
           _sbId: row.id,
@@ -983,11 +991,12 @@
           sev: row.severity === 'critical' ? 'crit' : 'warn',
           kind: row.status === 'escalated' ? 'Escalated alert' : 'Supabase alert',
           icon: 'alert',
-          title: row.metric_label || 'System alert',
-          detail: `${ghLabel ? ghLabel + ' · ' : ''}Synced from Supabase${row.snoozed_until ? ' · Snoozed' : ''}.`,
+          title: parsedTitle,
+          detail: detailParts.join(' '),
           link: ghId ? '#' + ghId : '#alerts',
           linkLabel: ghLabel ? 'Open ' + ghLabel : 'Open alerts',
           age: ageMin,
+          triggeredAt: createdMs,
           state,
           stateBy: row.is_muted ? 'Pager / Supabase' : undefined,
         });

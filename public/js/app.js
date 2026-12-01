@@ -1038,20 +1038,25 @@ function alerts() {
       const st = metricStatus(r[s.k], t[s.k]); if (st === 'ok' || st === 'nodata') return;
       const low = Number(r[s.k]) < t[s.k][0];
       let title = `${s.label} ${low ? 'low' : 'high'} in ${g.name}`;
-      if (s.k === 'res') title = `Low water level in ${g.name} reservoir`;
+      if (s.k === 'res') title = `Low water level in ${g.name}`;
       if (s.k === 'temp') title = `Temperature ${low ? 'below' : 'above'} target in ${g.name}`;
       const srcLabel = !live ? 'Demo reading.' : meta?.source === 'manual' ? 'Manual meter reading.' : 'Live sensor reading.';
       const metricAt = meta?.updatedAtByMetric?.[s.k] || meta?.lastAt;
       const age = !live ? (READ_AT[g.id] ?? 1) : (metricAt ? Math.max(1, Math.round((Date.now() - metricAt) / 60000)) : 1);
+      const triggeredAt = !live ? (Date.now() - age * 60000) : (metricAt || null);
+      const detailPrefix = s.k === 'res' ? 'Reservoir reading' : 'Reading';
       list.push({ id: `sensor-${g.id}-${s.k}`, sev: st, kind: s.k === 'res' ? 'Water level' : s.k === 'temp' ? 'Temperature' : 'Sensor', icon: s.icon, title,
-        detail: `Reading ${num(r[s.k], s.dec)}${s.unit ? ' ' + s.unit : ''}, target ${t[s.k][0]}–${t[s.k][1]}${s.unit ? ' ' + s.unit : ''}. ${srcLabel}`, link: '#' + g.id, linkLabel: 'Open ' + g.name, age });
+        detail: `${detailPrefix} ${num(r[s.k], s.dec)}${s.unit ? ' ' + s.unit : ''}, target ${t[s.k][0]}–${t[s.k][1]}${s.unit ? ' ' + s.unit : ''}. ${srcLabel}`, link: '#' + g.id, linkLabel: 'Open ' + g.name, age, triggeredAt });
     });
   });
   batches().forEach(b => (b.observations || []).forEach((o, i) => {
-    if (o.flag && b.stage !== 'Harvested' && daysFrom(o.date) >= -14) list.push({ id: `disease-${b.id}-${i}`, sev: 'crit', kind: 'Suspected disease', icon: 'scan', title: `${o.flag} reported in ${b.id} (${cropDef(b.crop).label})`, detail: `${ghName(b.ghId)}, zone ${b.zone}: “${o.note}” — ${o.by}, ${fmtD(o.date)}.`, action: { act: 'batch', id: b.id, label: 'View batch' }, age: -daysFrom(o.date) * 1440 });
+    if (o.flag && b.stage !== 'Harvested' && daysFrom(o.date) >= -14) list.push({ id: `disease-${b.id}-${i}`, sev: 'crit', kind: 'Suspected disease', icon: 'scan', title: `${o.flag} reported in ${b.id} (${cropDef(b.crop).label})`, detail: `${ghName(b.ghId)}, zone ${b.zone}: “${o.note}” — ${o.by}, ${fmtD(o.date)}.`, action: { act: 'batch', id: b.id, label: 'View batch' }, age: -daysFrom(o.date) * 1440, triggeredAt: parseD(o.date).getTime() });
   }));
-  inventory().filter(i => Number(i.qty) < Number(i.threshold)).forEach(i => list.push({ id: `inv-${i.id}`, sev: Number(i.qty) < Number(i.threshold) * 0.5 ? 'crit' : 'warn', kind: 'Low inventory', icon: 'box', title: `${i.name} below reorder point`, detail: `${num(i.qty)} ${i.unit} on hand, reorder at ${num(i.threshold)} ${i.unit}. Supplier: ${i.supplier}.`, link: '#inventory', linkLabel: 'Open inventory', age: 600 }));
-  tasks().filter(isOverdue).forEach(t => list.push({ id: `task-${t.id}`, sev: t.priority === 'High' ? 'crit' : 'warn', kind: 'Overdue task', icon: 'clipboard', title: `Overdue: ${t.title}`, detail: `Assigned to ${t.assignee}, ${ghName(t.ghId)}. Was due ${fmtD(t.due)} at ${fmtT(t.time)}.`, action: { act: 'task-edit', id: t.id, label: 'Open task' }, age: Math.round((Date.now() - parseD(t.due).getTime() - timeMs(t.time)) / 60000) }));
+  inventory().filter(i => Number(i.qty) < Number(i.threshold)).forEach(i => list.push({ id: `inv-${i.id}`, sev: Number(i.qty) < Number(i.threshold) * 0.5 ? 'crit' : 'warn', kind: 'Low inventory', icon: 'box', title: `${i.name} below reorder point`, detail: `${num(i.qty)} ${i.unit} on hand, reorder at ${num(i.threshold)} ${i.unit}. Supplier: ${i.supplier}.`, link: '#inventory', linkLabel: 'Open inventory', age: 600, triggeredAt: null }));
+  tasks().filter(isOverdue).forEach(t => {
+    const dueMs = parseD(t.due).getTime() + timeMs(t.time);
+    list.push({ id: `task-${t.id}`, sev: t.priority === 'High' ? 'crit' : 'warn', kind: 'Overdue task', icon: 'clipboard', title: `Overdue: ${t.title}`, detail: `Assigned to ${t.assignee}, ${ghName(t.ghId)}. Was due ${fmtD(t.due)} at ${fmtT(t.time)}.`, action: { act: 'task-edit', id: t.id, label: 'Open task' }, age: Math.round((Date.now() - dueMs) / 60000), triggeredAt: dueMs });
+  });
   const state = Store.data.alerts || {};
   list.forEach(a => { a.state = state[a.id]?.status || 'new'; a.stateBy = state[a.id]?.updatedBy; });
   if (isAccountAppMode() && window.SupabaseSync) {
@@ -1067,6 +1072,20 @@ function alerts() {
 }
 const activeAlerts = () => alerts().filter(a => a.state !== 'resolved');
 const ageText = m => m < 60 ? `${Math.max(1, m)} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
+function alertTimeText(a) {
+  const rel = ageText(a?.age ?? 1);
+  if (!a?.triggeredAt || !Number.isFinite(Number(a.triggeredAt))) return rel;
+  const d = new Date(Number(a.triggeredAt));
+  const sameDay = d.getFullYear() === TODAY.getFullYear() && d.getMonth() === TODAY.getMonth() && d.getDate() === TODAY.getDate();
+  const clock = sameDay ? d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : fmtDT(d.getTime());
+  return `${clock} · ${rel}`;
+}
+function alertSummaryTitle(a) {
+  const raw = String(a?.title || 'System alert').trim();
+  const sepIdx = raw.indexOf(' · ');
+  const head = sepIdx > 0 ? raw.slice(0, sepIdx).trim() : raw;
+  return head.replace(/\s+reservoir$/i, '');
+}
 
 /* Sensor history (demo or live) */
 function history(ghId, key, range) {
@@ -2337,14 +2356,25 @@ function alertFeed(list, full = false) {
       ? empty('check', 'No active alerts', 'Waiting for live sensor data, crop observations, stock alerts, or task warnings.')
       : empty('check', 'No active alerts', 'Every greenhouse, inventory item and task is within its targets.');
   }
-  return `<div class="alerts">${list.map(a => `<div class="alert ${a.sev} ${a.state === 'acknowledged' ? 'acked' : ''}">
-    <span class="sev-ico">${ic(a.icon)}</span>
-    <div style="min-width:0"><b>${esc(a.title)}</b>${full ? `<p>${esc(a.detail)}</p>` : ''}
-      <div class="alert-meta"><span class="small muted">${ageText(a.age)}</span>${badge(a.sev)}<span class="tag">${a.kind}</span>${a.state === 'acknowledged' ? `<span class="small muted">Acknowledged${a.stateBy ? ' by ' + esc(a.stateBy) : ''}</span>` : ''}</div>
-      ${full ? `<div class="toolbar" style="margin-top:8px">${a.link ? `<a class="btn sm" href="${a.link}">${a.linkLabel}</a>` : ''}${a.action ? `<button class="btn sm" data-act="${a.action.act}" data-id="${a.action.id}">${a.action.label}</button>` : ''}${a.state === 'new' ? `<button class="btn sm" data-act="alert-ack" data-id="${a.id}">Acknowledge</button>` : ''}${a.state !== 'resolved' ? `<button class="btn sm" data-act="alert-resolve" data-id="${a.id}">Mark resolved</button>` : `<button class="btn sm" data-act="alert-reopen" data-id="${a.id}">Reopen</button>`}</div>` : ''}
-    </div>
-    ${!full ? `<div class="toolbar" style="align-self:center"><button class="btn sm" data-act="alert-view" data-id="${esc(a.id)}">View</button></div>` : ''}
-  </div>`).join('')}</div>`;
+  return `<div class="alerts">${list.map(a => full
+    ? `<div class="alert ${a.sev} ${a.state === 'acknowledged' ? 'acked' : ''}">
+        <span class="sev-ico">${ic(a.icon)}</span>
+        <div style="min-width:0"><b>${esc(a.title)}</b><p>${esc(a.detail)}</p>
+          <div class="alert-meta"><span class="small muted">${esc(alertTimeText(a))}</span>${badge(a.sev)}<span class="tag">${esc(a.kind)}</span>${a.state === 'acknowledged' ? `<span class="small muted">Acknowledged${a.stateBy ? ' by ' + esc(a.stateBy) : ''}</span>` : ''}</div>
+          <div class="toolbar" style="margin-top:8px">${a.link ? `<a class="btn sm" href="${a.link}">${esc(a.linkLabel)}</a>` : ''}${a.action ? `<button class="btn sm" data-act="${a.action.act}" data-id="${esc(a.action.id)}">${esc(a.action.label)}</button>` : ''}${a.state === 'new' ? `<button class="btn sm" data-act="alert-ack" data-id="${esc(a.id)}">Acknowledge</button>` : ''}${a.state !== 'resolved' ? `<button class="btn sm" data-act="alert-resolve" data-id="${esc(a.id)}">Mark resolved</button>` : `<button class="btn sm" data-act="alert-reopen" data-id="${esc(a.id)}">Reopen</button>`}</div>
+        </div>
+      </div>`
+    : `<div class="alert ${a.sev} ${a.state === 'acknowledged' ? 'acked' : ''}">
+        <span class="sev-ico">${ic(a.icon)}</span>
+        <div class="alert-body">
+          <b>${esc(alertSummaryTitle(a))}</b>
+          <div class="alert-meta">
+            <div class="alert-meta-info">${badge(a.sev)}<span class="small muted">${esc(alertTimeText(a))}</span>${a.state === 'acknowledged' ? `<span class="small muted">Ack${a.stateBy ? ' · ' + esc(a.stateBy) : ''}</span>` : ''}</div>
+            <button type="button" class="btn sm alert-view-btn" data-act="alert-view" data-id="${esc(a.id)}">View</button>
+          </div>
+        </div>
+      </div>`
+  ).join('')}</div>`;
 }
 function pipelineTable(list, actions = false) {
   if (!list.length) return empty('basket', 'No upcoming harvests', 'Add a crop batch to see it in the pipeline.');
@@ -4393,20 +4423,25 @@ document.addEventListener('click', async e => {
       confirmDelete('this inventory item', async () => { await Store.remove('inventory', id); return 'Inventory item deleted.'; });
       break;
     case 'move-new': if (checkDemoCreateAllowed()) moveForm(id); break;
-    case 'alert-ack': setAlert(id, 'acknowledged'); break;
-    case 'alert-resolve': setAlert(id, 'resolved'); break;
-    case 'alert-reopen': setAlert(id, 'new'); break;
+    case 'alert-ack': setAlert(id, 'acknowledged'); if ($('#modal')?.open) closeModal(); break;
+    case 'alert-resolve': setAlert(id, 'resolved'); if ($('#modal')?.open) closeModal(); break;
+    case 'alert-reopen': setAlert(id, 'new'); if ($('#modal')?.open) closeModal(); break;
     case 'alert-view': {
       const a = alerts().find(x => x.id === id);
       if (!a) break;
+      const rawTitle = String(a.title || 'System alert').trim();
+      const sepIdx = rawTitle.indexOf(' · ');
+      const modalTitle = sepIdx > 0 ? rawTitle.slice(0, sepIdx).trim() : rawTitle;
+      const extraFromTitle = sepIdx > 0 ? rawTitle.slice(sepIdx + 3).trim() : '';
+      const fullDetail = [extraFromTitle, a.detail].filter(Boolean).join(' ');
       openModal({
-        title: a.title,
+        title: modalTitle,
         body: `<div style="display:grid;gap:12px">
-          <div style="display:flex;align-items:center;gap:8px">${badge(a.sev)}<span class="tag">${esc(a.kind)}</span><span class="muted small">${ageText(a.age)}</span></div>
-          <p style="line-height:1.5">${esc(a.detail)}</p>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${badge(a.sev)}<span class="tag">${esc(a.kind)}</span><span class="muted small">Triggered ${esc(alertTimeText(a))}</span></div>
+          <p style="line-height:1.5">${esc(fullDetail || 'No additional details recorded.')}</p>
           ${a.state === 'acknowledged' ? `<p class="small muted">Acknowledged${a.stateBy ? ' by ' + esc(a.stateBy) : ''}</p>` : ''}
         </div>`,
-        footer: `<div class="toolbar">${a.link ? `<a class="btn sm" href="${a.link}">${esc(a.linkLabel || 'Open link')}</a>` : ''}${a.action ? `<button class="btn sm" data-act="${a.action.act}" data-id="${esc(a.action.id)}">${esc(a.action.label)}</button>` : ''}${a.state === 'new' ? `<button class="btn sm" data-act="alert-ack" data-id="${esc(a.id)}">Acknowledge</button>` : ''}${a.state !== 'resolved' ? `<button class="btn sm" data-act="alert-resolve" data-id="${esc(a.id)}">Mark resolved</button>` : `<button class="btn sm" data-act="alert-reopen" data-id="${esc(a.id)}">Reopen</button>`}</div>`
+        footer: `<div class="toolbar">${a.link ? `<a class="btn sm" href="${a.link}" data-close>${esc(a.linkLabel || 'Open link')}</a>` : ''}${a.action ? `<button class="btn sm" data-act="${a.action.act}" data-id="${esc(a.action.id)}">${esc(a.action.label)}</button>` : ''}${a.state === 'new' ? `<button class="btn sm" data-act="alert-ack" data-id="${esc(a.id)}">Acknowledge</button>` : ''}${a.state !== 'resolved' ? `<button class="btn sm" data-act="alert-resolve" data-id="${esc(a.id)}">Mark resolved</button>` : `<button class="btn sm" data-act="alert-reopen" data-id="${esc(a.id)}">Reopen</button>`}</div>`
       });
       break;
     }
