@@ -480,10 +480,34 @@
     }
   }
 
-  function syncPut(col, doc) {
+  async function detachZoneReferences(ctx, zoneUuid) {
+    const refTables = ['devices', 'crop_batches', 'farmer_tasks', 'harvest_logs', 'alerts', 'sensor_readings'];
+    for (const t of refTables) {
+      try {
+        const upd = await ctx.sb
+          .from(t)
+          .update({ zone_id: null })
+          .eq('farm_id', ctx.farmId)
+          .eq('zone_id', zoneUuid);
+        if (upd.error && (t === 'alerts' || t === 'sensor_readings')) {
+          await ctx.sb
+            .from(t)
+            .delete()
+            .eq('farm_id', ctx.farmId)
+            .eq('zone_id', zoneUuid);
+        }
+      } catch {}
+    }
+  }
+
+  function syncPut(col, doc, opts = {}) {
     return enqueueWrite(async () => {
       const ctx = getContext();
-      if (!ctx || !doc || doc._deleted) return;
+      if (!doc || doc._deleted) return;
+      if (!ctx) {
+        if (opts.throwOnError) throw new Error('Sign in with an authorized farm account first.');
+        return;
+      }
       try {
         if (col === 'farm' && doc.id === 'meta') {
           const { error } = await ctx.sb.from('farms').update({
@@ -571,6 +595,7 @@
             is_muted: isMuted,
             resolved_at: status === 'resolved' ? new Date().toISOString() : null,
           }).eq('id', alertUuid).eq('farm_id', ctx.farmId);
+          if (error) throw error;
           if (!error) {
             if (ext) {
               ext.state = doc.status;
@@ -588,14 +613,19 @@
         }
       } catch (e) {
         console.warn(`Supabase syncPut(${col}) failed:`, e?.message || e);
+        if (opts.throwOnError) throw e;
       }
     });
   }
 
-  function syncRemove(col, id) {
+  function syncRemove(col, id, opts = {}) {
     return enqueueWrite(async () => {
+      if (!id) return;
       const ctx = getContext();
-      if (!ctx || !id) return;
+      if (!ctx) {
+        if (opts.throwOnError) throw new Error('Sign in with an authorized farm account first.');
+        return;
+      }
       const tableMap = {
         greenhouses: 'zones',
         readings: 'sensor_readings',
@@ -609,21 +639,38 @@
       if (!table) return;
       try {
         const rowUuid = deterministicUuid(ctx.farmId, table, id);
-        const { error } = await ctx.sb.from(table).delete().eq('id', rowUuid).eq('farm_id', ctx.farmId);
+        let { error } = await ctx.sb.from(table).delete().eq('id', rowUuid).eq('farm_id', ctx.farmId);
+        if (error && table === 'zones') {
+          const msg = `${error.code || ''} ${error.message || ''} ${error.details || ''}`;
+          if (error.code === '23503' || /foreign key|constraint|referenced|violates/i.test(msg)) {
+            await detachZoneReferences(ctx, rowUuid);
+            const retry = await ctx.sb.from('zones').delete().eq('id', rowUuid).eq('farm_id', ctx.farmId);
+            error = retry.error;
+          }
+        }
         if (error) throw error;
-        if (table === 'zones') knownSyncedZones.delete(rowUuid);
+        if (table === 'zones') {
+          knownSyncedZones.delete(rowUuid);
+          externalAlerts = externalAlerts.filter(a => a._zoneUuid !== rowUuid && a.link !== `#${id}`);
+          syncAlertSentMap.clear();
+        }
         if (table === 'crop_batches') knownSyncedBatches.delete(rowUuid);
         scheduleDerivedAlertsSync();
       } catch (e) {
         console.warn(`Supabase syncRemove(${col}) failed:`, e?.message || e);
+        if (opts.throwOnError) throw e;
       }
     });
   }
 
-  function syncTelemetry(ghId, metrics, at) {
+  function syncTelemetry(ghId, metrics, at, opts = {}) {
     return enqueueWrite(async () => {
+      if (!ghId || !metrics) return;
       const ctx = getContext();
-      if (!ctx || !ghId || !metrics) return;
+      if (!ctx) {
+        if (opts.throwOnError) throw new Error('Sign in with an authorized farm account first.');
+        return;
+      }
       try {
         await ensureZoneSynced(ctx, ghId);
         const zoneUuid = deterministicUuid(ctx.farmId, 'zones', ghId);
@@ -644,6 +691,7 @@
         scheduleDerivedAlertsSync();
       } catch (e) {
         console.warn('Supabase telemetry sync failed:', e?.message || e);
+        if (opts.throwOnError) throw e;
       }
     });
   }
@@ -724,6 +772,7 @@
 
     // 1. Zones -> greenhouses & targets
     if (!zonesRes.error && Array.isArray(zonesRes.data)) {
+      const pulledZoneIds = new Set(zonesRes.data.map(z => z.id));
       zonesRes.data.forEach(z => {
         knownSyncedZones.add(z.id);
         const localId = zoneUuidToLocal.get(z.id) || z.id;
@@ -765,6 +814,18 @@
           }
         }
       });
+      if (pendingOps === 0 && global.Store?._backendStateAvailable === false) {
+        Object.values(acc.greenhouses || {}).forEach(g => {
+          if (!g || g._deleted) return;
+          const zUuid = deterministicUuid(ctx.farmId, 'zones', g.id);
+          if (knownSyncedZones.has(zUuid) && !pulledZoneIds.has(zUuid)) {
+            delete acc.greenhouses[g.id];
+            if (acc.targets) delete acc.targets[g.id];
+            knownSyncedZones.delete(zUuid);
+            changed = true;
+          }
+        });
+      }
     }
 
     // 2. Devices
@@ -987,6 +1048,7 @@
         nextExternal.push({
           id: row.id,
           _sbId: row.id,
+          _zoneUuid: row.zone_id || null,
           _fromSupabase: true,
           sev: row.severity === 'critical' ? 'crit' : 'warn',
           kind: row.status === 'escalated' ? 'Escalated alert' : 'Supabase alert',

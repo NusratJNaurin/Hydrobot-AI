@@ -306,7 +306,11 @@ const Store = {
   syncError: null,
   error: null,
   pollTimer: null,
+  _backendStateAvailable: null,
   get data() { return isAccountAppMode() ? this.accountData : this.demoData; },
+  canDirectSupabase() {
+    return isAccountAppMode() && Boolean(AuthState.session?.access_token) && isUuid(this.scopeFarmId()) && Boolean(window.SupabaseSync);
+  },
   scopeFarmId() {
     const raw = (typeof AuthState !== 'undefined' && AuthState.currentFarmId) ? AuthState.currentFarmId : (ui.farm || 'riverside');
     const clean = String(raw || 'riverside').trim();
@@ -399,7 +403,7 @@ const Store = {
         if (!msg || typeof msg !== 'object') return;
         if (msg.type === 'state_changed' && this.mode === 'backend') {
           if (msg.mode === 'account' && isAccountAppMode() && AuthState.session?.access_token) {
-            this.syncIncremental();
+            this.syncIncremental(true);
           }
         }
       };
@@ -420,20 +424,65 @@ const Store = {
     }
     const farmId = encodeURIComponent(this.scopeFarmId());
     const qs = `mode=live&farmId=${farmId}${since >= 0 ? `&since=${since}` : ''}`;
-    const res = await fetch(`/api/farm-state?${qs}`, {
-      method: 'GET',
-      cache: 'no-store',
-      headers: this.authHeaders(),
-    });
-    if (res.status === 404 || res.status === 405) return { unavailable: true };
-    const data = await res.json().catch(() => null);
+    let res;
+    try {
+      res = await fetch(`/api/farm-state?${qs}`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: this.authHeaders(),
+      });
+    } catch (networkErr) {
+      if (this.canDirectSupabase()) {
+        this._backendStateAvailable = false;
+        return { unavailable: true };
+      }
+      throw networkErr;
+    }
+    const ctype = String(res.headers.get('content-type') || '').toLowerCase();
+    const data = ctype.includes('application/json') ? await res.json().catch(() => null) : null;
+    if ([404, 405, 501, 502, 503, 504].includes(res.status) || !data) {
+      this._backendStateAvailable = false;
+      return { unavailable: true };
+    }
     if (!res.ok) {
       const err = new Error(data?.error || `Sync failed (${res.status}).`);
       err.status = res.status;
       err.code = data?.code || 'sync_error';
       throw err;
     }
+    this._backendStateAvailable = true;
     return data;
+  },
+  async postBackendState(url, payload, fallbackErrorMsg) {
+    if (this._backendStateAvailable === false) {
+      return { saved: false, out: null };
+    }
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      });
+    } catch (networkErr) {
+      if (this.canDirectSupabase()) {
+        this._backendStateAvailable = false;
+        return { saved: false, out: null };
+      }
+      throw networkErr;
+    }
+    const ctype = String(res.headers.get('content-type') || '').toLowerCase();
+    const out = ctype.includes('application/json') ? await res.json().catch(() => null) : null;
+    if ([404, 405, 501, 502, 503, 504].includes(res.status) || !out) {
+      this._backendStateAvailable = false;
+      return { saved: false, out: null };
+    }
+    this._backendStateAvailable = true;
+    if (!res.ok) {
+      throw new Error(out?.error || fallbackErrorMsg);
+    }
+    if (out?.revision) this.rev.account = Number(out.revision);
+    return { saved: true, out };
   },
   async migrateLegacyRiversideInBackground(scopedFarmId) {
     if (!isUuid(scopedFarmId)) return;
@@ -453,7 +502,7 @@ const Store = {
         .some(c => Object.keys(legacyCols[c] || {}).length > 0);
       if (!hasLegacy) return;
       const mergeRes = await fetch('/api/farm-state', {
-        method: 'PUT',
+        method: 'POST',
         headers: this.authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ mode: 'live', farmId: scopedFarmId, op: 'merge', collections: legacyCols }),
       });
@@ -469,7 +518,7 @@ const Store = {
         Object.keys(map).forEach(id => { tombstones[c][id] = { id, _deleted: true }; });
       });
       void fetch('/api/farm-state', {
-        method: 'PUT',
+        method: 'POST',
         headers: this.authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ mode: 'live', farmId: 'riverside', op: 'merge', collections: tombstones }),
       }).catch(() => {});
@@ -481,6 +530,7 @@ const Store = {
     if (!isAccountAppMode() || !AuthState.session?.access_token) return false;
     this.resetCollections(this.accountData);
     this.rev.account = -1;
+    this._backendStateAvailable = null;
     window.HydrobotData?.clearAllLiveData?.();
     const scopedFarmId = this.scopeFarmId();
     const useSb = isUuid(scopedFarmId) && Boolean(window.SupabaseSync);
@@ -558,29 +608,31 @@ const Store = {
   async loadFromBackend() {
     return this.loadActiveMode();
   },
-  async syncIncremental() {
+  async syncIncremental(forcePull = false) {
     if (this.mode !== 'backend' || document.hidden) return;
     if (!isAccountAppMode() || !AuthState.session?.access_token) return;
     try {
-      const res = await this.fetchAccountState(this.rev.account);
-      if (res && !res.unavailable && !res.unchanged) {
-        COLS.forEach(c => { this.accountData[c] = res.collections?.[c] || {}; });
-        this.rev.account = Number(res.revision) || this.rev.account;
-        if (window.HydrobotData) {
-          window.HydrobotData.hydrateLiveData({
-            telemetry: res.telemetry || {},
-            telemetryHistory: res.telemetryHistory || {},
-            resourceSeries: res.resourceSeries || [],
-          });
+      if (this._backendStateAvailable !== false) {
+        const res = await this.fetchAccountState(this.rev.account);
+        if (res && !res.unavailable && !res.unchanged) {
+          COLS.forEach(c => { this.accountData[c] = res.collections?.[c] || {}; });
+          this.rev.account = Number(res.revision) || this.rev.account;
+          if (window.HydrobotData) {
+            window.HydrobotData.hydrateLiveData({
+              telemetry: res.telemetry || {},
+              telemetryHistory: res.telemetryHistory || {},
+              resourceSeries: res.resourceSeries || [],
+            });
+          }
+          _alertsFrameCache = null;
+          this.syncError = null;
+          window.LiveGardenUI?.updateInPlace?.();
+          scheduleRender();
         }
-        _alertsFrameCache = null;
-        this.syncError = null;
-        window.LiveGardenUI?.updateInPlace?.();
-        scheduleRender();
       }
       if (window.SupabaseSync) {
         const now = Date.now();
-        if (!this._lastSbPullAt || now - this._lastSbPullAt >= 30000) {
+        if (forcePull || !this._lastSbPullAt || now - this._lastSbPullAt >= 30000) {
           this._lastSbPullAt = now;
           await window.SupabaseSync.pullAll({ pushLocalFirst: false });
         }
@@ -656,26 +708,25 @@ const Store = {
     this.accountData[col] = { ...this.accountData[col], [doc.id]: clean };
     _alertsFrameCache = null;
     try {
-      const res = await fetch('/api/farm-state', {
-        method: 'PUT',
-        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          mode: 'live',
-          farmId: this.scopeFarmId(),
-          op: clean._deleted ? 'remove' : 'put',
-          col,
-          id: clean.id,
-          doc: clean,
-        }),
-      });
-      const out = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(out?.error || 'Could not save to server.');
-      if (out?.revision) this.rev.account = Number(out.revision);
+      const { saved: savedToBackend } = await this.postBackendState('/api/farm-state', {
+        mode: 'live',
+        farmId: this.scopeFarmId(),
+        op: clean._deleted ? 'remove' : 'put',
+        col,
+        id: clean.id,
+        doc: clean,
+      }, 'Could not save to server.');
       this.syncError = null;
       if (window.SupabaseSync) {
-        void window.SupabaseSync.syncPut(col, clean).catch(err => {
-          console.warn(`Background Supabase syncPut(${col}) warning:`, err?.message || err);
-        });
+        if (!savedToBackend && this.canDirectSupabase()) {
+          await window.SupabaseSync.syncPut(col, clean, { throwOnError: true });
+        } else {
+          void window.SupabaseSync.syncPut(col, clean).catch(err => {
+            console.warn(`Background Supabase syncPut(${col}) warning:`, err?.message || err);
+          });
+        }
+      } else if (!savedToBackend) {
+        throw new Error('Could not save to server.');
       }
       if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col, id: doc.id, mode: 'account' });
     } catch (e) {
@@ -699,6 +750,11 @@ const Store = {
       const copy = { ...this.demoData[col] };
       delete copy[id];
       this.demoData[col] = copy;
+      if (col === 'greenhouses' && this.demoData.targets && id in this.demoData.targets) {
+        const tCopy = { ...this.demoData.targets };
+        delete tCopy[id];
+        this.demoData.targets = tCopy;
+      }
       const entryKey = `${col}:${id}`;
       const createdKeys = (Array.isArray(this.demoMeta?.createdKeys) ? this.demoMeta.createdKeys : []).filter(k => k !== entryKey);
       this.demoMeta = {
@@ -708,6 +764,7 @@ const Store = {
         createdKeys,
       };
       this.rev.demo = (Number(this.rev.demo) || 0) + 1;
+      if (col === 'greenhouses' && ui.nutGh === id) ui.nutGh = greenhouses()[0]?.id || '';
       _alertsFrameCache = null;
       window.LiveGardenUI?.updateInPlace?.();
       scheduleRender();
@@ -716,27 +773,42 @@ const Store = {
 
     if (!isAccountAppMode() || !AuthState.session?.access_token) return;
     const prev = this.accountData[col][id];
+    const prevTarget = col === 'greenhouses' ? this.accountData.targets?.[id] : undefined;
     const copy = { ...this.accountData[col] };
     delete copy[id];
     this.accountData[col] = copy;
+    if (col === 'greenhouses' && this.accountData.targets && id in this.accountData.targets) {
+      const tCopy = { ...this.accountData.targets };
+      delete tCopy[id];
+      this.accountData.targets = tCopy;
+    }
     _alertsFrameCache = null;
     try {
-      const res = await fetch('/api/farm-state', {
-        method: 'PUT',
-        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ mode: 'live', farmId: this.scopeFarmId(), op: 'remove', col, id }),
-      });
-      const out = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(out?.error || 'Could not remove record on server.');
-      if (out?.revision) this.rev.account = Number(out.revision);
+      const { saved: removedOnBackend } = await this.postBackendState('/api/farm-state', {
+        mode: 'live',
+        farmId: this.scopeFarmId(),
+        op: 'remove',
+        col,
+        id,
+      }, 'Could not remove record on server.');
       if (window.SupabaseSync) {
-        void window.SupabaseSync.syncRemove(col, id).catch(err => {
-          console.warn(`Background Supabase syncRemove(${col}) warning:`, err?.message || err);
-        });
+        if (!removedOnBackend && this.canDirectSupabase()) {
+          await window.SupabaseSync.syncRemove(col, id, { throwOnError: true });
+        } else {
+          void window.SupabaseSync.syncRemove(col, id).catch(err => {
+            console.warn(`Background Supabase syncRemove(${col}) warning:`, err?.message || err);
+          });
+        }
+      } else if (!removedOnBackend) {
+        throw new Error('Could not remove record on server.');
       }
+      if (col === 'greenhouses' && ui.nutGh === id) ui.nutGh = greenhouses()[0]?.id || '';
       if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col, id, mode: 'account' });
     } catch (e) {
       if (prev) this.accountData[col] = { ...this.accountData[col], [id]: prev };
+      if (col === 'greenhouses' && prevTarget) {
+        this.accountData.targets = { ...this.accountData.targets, [id]: prevTarget };
+      }
       _alertsFrameCache = null;
       throw e;
     }
@@ -751,18 +823,23 @@ const Store = {
       window.HydrobotData.ingestSensorReading(ghId, metrics, meta);
     }
     if (this.mode === 'backend') {
-      const res = await fetch('/api/telemetry/ingest', {
-        method: 'POST',
-        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ farmId: this.scopeFarmId(), ghId, metrics, source: meta.source || 'manual', at: meta.at || Date.now() }),
-      });
-      const out = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(out?.error || 'Could not save telemetry.');
-      if (out?.revision) this.rev.account = Number(out.revision);
+      const { saved: savedToBackend } = await this.postBackendState('/api/telemetry/ingest', {
+        farmId: this.scopeFarmId(),
+        ghId,
+        metrics,
+        source: meta.source || 'manual',
+        at: meta.at || Date.now(),
+      }, 'Could not save telemetry.');
       if (window.SupabaseSync) {
-        void window.SupabaseSync.syncTelemetry(ghId, metrics, meta.at || Date.now()).catch(err => {
-          console.warn('Background Supabase telemetry sync warning:', err?.message || err);
-        });
+        if (!savedToBackend && this.canDirectSupabase()) {
+          await window.SupabaseSync.syncTelemetry(ghId, metrics, meta.at || Date.now(), { throwOnError: true });
+        } else {
+          void window.SupabaseSync.syncTelemetry(ghId, metrics, meta.at || Date.now()).catch(err => {
+            console.warn('Background Supabase telemetry sync warning:', err?.message || err);
+          });
+        }
+      } else if (!savedToBackend) {
+        throw new Error('Could not save telemetry.');
       }
     }
     if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col: 'telemetry', id: ghId, mode: 'account' });
@@ -811,14 +888,11 @@ const Store = {
       else window.HydrobotData.upsertResourcePoint(payload);
     }
     if (this.mode === 'backend') {
-      const res = await fetch('/api/telemetry/resources', {
-        method: 'POST',
-        headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ farmId: this.scopeFarmId(), op, ...payload }),
-      });
-      const out = await res.json().catch(() => null);
-      if (!res.ok) throw new Error(out?.error || 'Could not save resource meter log.');
-      if (out?.revision) this.rev.account = Number(out.revision);
+      await this.postBackendState('/api/telemetry/resources', {
+        farmId: this.scopeFarmId(),
+        op,
+        ...payload,
+      }, 'Could not save resource meter log.');
     }
     if (SYNC_CHANNEL) SYNC_CHANNEL.postMessage({ type: 'state_changed', col: 'resources', id: payload.date, mode: 'account' });
     scheduleRender();
@@ -4367,10 +4441,14 @@ document.addEventListener('click', async e => {
       ghForm();
       break;
     case 'gh-edit': can('targets') ? ghForm(id) : toast('Editing greenhouses requires manager or owner access.', 'error'); break;
-    case 'gh-delete':
+    case 'gh-delete': {
+      if (!can('targets')) { toast('Deleting greenhouses requires manager or owner access.', 'error'); break; }
       if (!guardDemoDelete('greenhouses', id)) break;
-      confirmDelete(`greenhouse ${ghName(id)}`, async () => { await Store.remove('greenhouses', id); if (ui.route === id) go('greenhouses'); return 'Greenhouse deleted.'; });
+      const ghLabel = ghName(id);
+      const whatLabel = /^greenhouse\b/i.test(ghLabel) ? ghLabel : `greenhouse ${ghLabel}`;
+      confirmDelete(whatLabel, async () => { await Store.remove('greenhouses', id); if (ui.route === id) go('greenhouses'); return 'Greenhouse deleted.'; });
       break;
+    }
     case 'crop-manage': cropsManagerModal(); break;
     case 'crop-new': if (checkDemoCreateAllowed()) cropForm(); break;
     case 'crop-edit': cropForm(id); break;
