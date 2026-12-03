@@ -1321,43 +1321,293 @@ function initScrollAnimations() {
 /* ================= Supabase Auth & Role Management ================= */
 let sbClient = null;
 let isSupabaseConfigured = false;
+const _sbRefreshInFlight = new Map();
 
-async function loadRuntimeConfigAndInitSupabase() {
-  const tryInitClient = (rawUrl, rawKey) => {
-    const url = String(rawUrl || '').trim();
-    const key = String(rawKey || '').trim();
-    if (
-      window.supabase &&
-      url &&
-      url !== 'https://your-project.supabase.co' &&
-      key &&
-      key !== 'your-anon-key'
-    ) {
-      sbClient = window.supabase.createClient(url, key, {
-        auth: {
-          autoRefreshToken: true,
-          persistSession: true,
-          detectSessionInUrl: true,
-        }
-      });
-      isSupabaseConfigured = true;
+function isInvalidRefreshTokenError(err) {
+  if (!err) return false;
+  const code = String(err.code || err.error_code || '').toLowerCase();
+  if (code === 'refresh_token_not_found' || code === 'invalid_grant' || code === 'session_not_found') return true;
+  const msg = String(err.message || err.msg || err.error_description || err.error || err || '');
+  return /invalid refresh token|refresh token not found|invalid_grant/i.test(msg);
+}
+
+function isValidJwtStructure(token) {
+  if (typeof token !== 'string') return false;
+  const parts = token.trim().split('.');
+  if (parts.length !== 3 || parts.some(p => !p)) return false;
+  try {
+    const payloadB64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (payloadB64.length % 4)) % 4;
+    const json = atob(payloadB64 + '='.repeat(padLen));
+    const obj = JSON.parse(json);
+    return Boolean(obj && typeof obj === 'object');
+  } catch {
+    return false;
+  }
+}
+
+function isInvalidSupabaseAuthError(err, httpStatus) {
+  const status = Number(httpStatus || err?.status || err?.statusCode || 0);
+  if (status === 401 || status === 403) return true;
+  if (!err) return false;
+  if (isInvalidRefreshTokenError(err)) return true;
+  const name = String(err.name || '').trim();
+  if (name === 'AuthSessionMissingError') return true;
+  const code = String(err.code || err.error_code || '').trim().toLowerCase();
+  if (
+    code === '401' ||
+    code === '403' ||
+    code === 'pgrst301' ||
+    code === 'pgrst302' ||
+    code === 'pgrst303' ||
+    code === 'bad_jwt' ||
+    code === 'invalid_jwt' ||
+    code === 'session_expired' ||
+    code === 'user_not_found' ||
+    code === 'user_banned' ||
+    code === 'unauthorized' ||
+    code === 'no_authorization'
+  ) {
+    return true;
+  }
+  const msg = String(
+    err.message ||
+    err.msg ||
+    err.error_description ||
+    err.error ||
+    err.details ||
+    err.hint ||
+    err ||
+    ''
+  );
+  return /jwt|jws|bad_jwt|invalid[_\s]+token|malformed[_\s]+token|token[_\s]+expired|expired[_\s]+token|auth session missing|session[_\s]+not[_\s]+found|session[_\s]+expired|unauthorized|missing authorization|invalid authorization|no authorization|invalid[_\s]+claim|signature[_\s]+verification|user from sub claim/i.test(msg);
+}
+
+function isLikelyNetworkOrServerOutage(err, httpStatus) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const status = Number(httpStatus || err?.status || err?.statusCode || 0);
+  if (status >= 500) return true;
+  const name = String(err?.name || '');
+  const msg = String(err?.message || err?.msg || err?.error || err || '');
+  if (name === 'TypeError' && /fetch|network/i.test(msg)) return true;
+  return /failed to fetch|network\s?error|load failed|fetch failed|internet disconnected|err_internet_disconnected|err_name_not_resolved|err_connection|econnrefused|enotfound|etimedout|timed?\s?out|abort|service unavailable|bad gateway|gateway timeout|internal server error/i.test(msg);
+}
+
+async function verifySupabaseSessionStillValid() {
+  if (!sbClient || !AuthState.session) return false;
+  const token = String(AuthState.session?.access_token || '').trim();
+  if (!isValidJwtStructure(token)) return false;
+  if (typeof sbClient.auth?.getUser !== 'function') return true;
+  try {
+    const { data, error } = await sbClient.auth.getUser(token);
+    if (error) {
+      if (isInvalidSupabaseAuthError(error)) return false;
       return true;
     }
-    return false;
-  };
+    if (!data?.user) return false;
+    return true;
+  } catch (err) {
+    if (isInvalidSupabaseAuthError(err)) return false;
+    return true;
+  }
+}
 
-  if (!tryInitClient(window.SUPABASE_URL, window.SUPABASE_ANON_KEY)) {
+function getSupabaseStorageKey(supabaseUrl) {
+  try {
+    const base = new URL(String(supabaseUrl || '').trim());
+    return `sb-${base.hostname.split('.')[0]}-auth-token`;
+  } catch {
+    return '';
+  }
+}
+
+function clearSupabaseStoredSessions(targetKey = '') {
+  try {
+    if (targetKey) localStorage.removeItem(targetKey);
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && /^sb-.+-auth-token/.test(k) && (!targetKey || k === targetKey)) {
+        toRemove.push(k);
+      }
+    }
+    toRemove.forEach(k => localStorage.removeItem(k));
+  } catch {}
+}
+
+let _invalidSessionResetActive = false;
+function handleInvalidSupabaseSession(storageKey = '') {
+  clearSupabaseStoredSessions(storageKey);
+  if (_invalidSessionResetActive) return;
+  _invalidSessionResetActive = true;
+  try {
+    if (AuthState.authView === 'verify' || AuthState.authView === 'reset') return;
+    const wasAccountSession = isAccountAppMode() || Boolean(AuthState.session);
+    if (wasAccountSession) {
+      resetSensitiveStateOnSignOut({ preserveAuthView: true });
+      AuthState.authView = 'signin';
+      AuthState.error = 'Your session expired. Please sign in again.';
+      render();
+      toast('Your session expired. Please sign in again.', 'error');
+    } else if (AuthState.session || AuthState.user) {
+      resetSensitiveStateOnSignOut({ preserveAuthView: true });
+    }
+  } finally {
+    _invalidSessionResetActive = false;
+  }
+}
+
+async function refreshOrClearStoredSession(sbUrl, sbKey, storageKey, cachedParsed = null) {
+  if (!storageKey) return null;
+  if (_sbRefreshInFlight.has(storageKey)) {
+    return _sbRefreshInFlight.get(storageKey);
+  }
+  const run = (async () => {
+    let raw = null;
+    let parsed = cachedParsed;
+    try {
+      raw = localStorage.getItem(storageKey);
+      if (!raw) return null;
+      parsed = JSON.parse(raw);
+    } catch {
+      clearSupabaseStoredSessions(storageKey);
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.access_token !== 'string' || !parsed.access_token || typeof parsed.refresh_token !== 'string' || !parsed.refresh_token) {
+      clearSupabaseStoredSessions(storageKey);
+      return null;
+    }
+    const expMs = Number(parsed.expires_at) * 1000;
+    if (Number.isFinite(expMs) && expMs - Date.now() >= 95000) {
+      return raw;
+    }
+    try {
+      const cleanUrl = String(sbUrl || '').replace(/\/+$/, '');
+      const resp = await window.fetch(`${cleanUrl}/auth/v1/token?grant_type=refresh_token`, {
+        method: 'POST',
+        headers: {
+          apikey: sbKey,
+          Authorization: `Bearer ${sbKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ refresh_token: parsed.refresh_token }),
+      });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        if (!data || !data.access_token || !data.refresh_token) {
+          handleInvalidSupabaseSession(storageKey);
+          return null;
+        }
+        const expiresAt = Number(data.expires_at) || (Math.floor(Date.now() / 1000) + Math.max(60, Number(data.expires_in) || 3600));
+        const nextSession = { ...parsed, ...data, expires_at: expiresAt };
+        const nextRaw = JSON.stringify(nextSession);
+        try { localStorage.setItem(storageKey, nextRaw); } catch {}
+        if (isAccountAppMode() || AuthState.session) {
+          AuthState.session = nextSession;
+          if (nextSession.user) AuthState.user = nextSession.user;
+        }
+        return nextRaw;
+      }
+      if (resp.status >= 400 && resp.status < 500) {
+        handleInvalidSupabaseSession(storageKey);
+        return null;
+      }
+      return raw;
+    } catch {
+      return raw;
+    }
+  })().finally(() => {
+    _sbRefreshInFlight.delete(storageKey);
+  });
+  _sbRefreshInFlight.set(storageKey, run);
+  return run;
+}
+
+function createSafeSupabaseStorage(sbUrl, sbKey, storageKey) {
+  return {
+    getItem(key) {
+      let raw = null;
+      try { raw = localStorage.getItem(key); } catch { return null; }
+      if (!raw || key !== storageKey) return raw;
+      let parsed = null;
+      try { parsed = JSON.parse(raw); } catch {
+        clearSupabaseStoredSessions(storageKey);
+        return null;
+      }
+      if (!parsed || typeof parsed !== 'object' || !parsed.access_token || !parsed.refresh_token) {
+        clearSupabaseStoredSessions(storageKey);
+        return null;
+      }
+      const expMs = Number(parsed.expires_at) * 1000;
+      if (Number.isFinite(expMs) && expMs - Date.now() >= 95000) {
+        return raw;
+      }
+      return refreshOrClearStoredSession(sbUrl, sbKey, storageKey, parsed);
+    },
+    setItem(key, value) {
+      try { localStorage.setItem(key, value); } catch {}
+    },
+    removeItem(key) {
+      try { localStorage.removeItem(key); } catch {}
+    },
+  };
+}
+
+function createSafeSupabaseFetch(storageKey) {
+  const nativeFetch = window.fetch.bind(window);
+  return async (input, init) => {
+    const resp = await nativeFetch(input, init);
+    try {
+      const reqUrl = typeof input === 'string' ? input : (input?.url || '');
+      if (reqUrl.includes('/auth/v1/token') && reqUrl.includes('grant_type=refresh_token') && !resp.ok && resp.status >= 400 && resp.status < 500) {
+        const body = await resp.clone().json().catch(() => null);
+        if (isInvalidRefreshTokenError(body)) {
+          queueMicrotask(() => handleInvalidSupabaseSession(storageKey));
+        }
+      }
+    } catch {}
+    return resp;
+  };
+}
+
+async function loadRuntimeConfigAndInitSupabase() {
+  const isPlaceholderConfig = (u, k) => (
+    !u || u === 'https://your-project.supabase.co' || !k || k === 'your-anon-key'
+  );
+  let url = String(window.SUPABASE_URL || '').trim();
+  let key = String(window.SUPABASE_ANON_KEY || '').trim();
+
+  if (isPlaceholderConfig(url, key)) {
     try {
       const res = await fetch('/api/config', { cache: 'no-store' });
       if (res.ok) {
         const cfg = await res.json();
         const vapidKey = String(cfg?.vapidPublicKey || window.VAPID_PUBLIC_KEY || '').trim();
         if (vapidKey) window.VAPID_PUBLIC_KEY = vapidKey;
-        tryInitClient(cfg?.supabaseUrl, cfg?.supabaseAnonKey);
+        url = String(cfg?.supabaseUrl || '').trim();
+        key = String(cfg?.supabaseAnonKey || '').trim();
       }
     } catch (e) {
       console.warn('Failed to load runtime config from /api/config:', e);
     }
+  }
+
+  if (window.supabase && !isPlaceholderConfig(url, key)) {
+    const storageKey = getSupabaseStorageKey(url);
+    await refreshOrClearStoredSession(url, key, storageKey);
+    sbClient = window.supabase.createClient(url, key, {
+      auth: {
+        autoRefreshToken: true,
+        persistSession: true,
+        detectSessionInUrl: true,
+        storageKey,
+        storage: createSafeSupabaseStorage(url, key, storageKey),
+      },
+      global: {
+        fetch: createSafeSupabaseFetch(storageKey),
+      },
+    });
+    isSupabaseConfigured = true;
   }
 
   window.sbClient = sbClient;
@@ -1539,7 +1789,25 @@ async function initAuth() {
       }, 1500);
     }
 
-    const { data: { session } } = await sbClient.auth.getSession();
+    let session = null;
+    try {
+      const { data, error } = await sbClient.auth.getSession();
+      if (error) {
+        if (isInvalidSupabaseAuthError(error)) {
+          clearSupabaseStoredSessions(getSupabaseStorageKey(sbClient?.supabaseUrl));
+        } else {
+          console.warn('Supabase getSession warning:', error?.message || error);
+        }
+      } else {
+        session = data?.session || null;
+      }
+    } catch (er) {
+      if (isInvalidSupabaseAuthError(er)) {
+        clearSupabaseStoredSessions(getSupabaseStorageKey(sbClient?.supabaseUrl));
+      } else {
+        console.warn('Supabase getSession exception:', er?.message || er);
+      }
+    }
     if (session && !AuthState.session) {
       AuthState.session = session;
       AuthState.user = session?.user || null;
@@ -1600,14 +1868,25 @@ async function initAuth() {
 async function loadUserProfile() {
   if (!sbClient || !AuthState.user) return null;
   try {
-    const { data, error } = await sbClient
+    const { data, error, status } = await sbClient
       .from('profiles')
       .select('*')
       .eq('id', AuthState.user.id)
       .maybeSingle();
-    if (error) throw error;
+    if (error) {
+      if (status && !error.status) error.status = status;
+      throw error;
+    }
+    if (status === 401 || status === 403) {
+      const err = new Error(`Unauthorized (${status})`);
+      err.status = status;
+      throw err;
+    }
     AuthState.profile = data || null;
   } catch (e) {
+    if (isInvalidSupabaseAuthError(e, e?.status)) {
+      throw e;
+    }
     console.warn('profiles RLS query skipped:', e?.message || e);
     AuthState.profile = null;
   }
@@ -1703,6 +1982,10 @@ async function activateAccountSession() {
   activateAccountUserId = uid;
   activateAccountInFlight = (async () => {
     try {
+      if (AuthState.session && !isValidJwtStructure(AuthState.session.access_token)) {
+        handleInvalidSupabaseSession(getSupabaseStorageKey(sbClient?.supabaseUrl));
+        return;
+      }
       AuthState.appMode = 'account';
       try { sessionStorage.removeItem(DEMO_SESSION_FLAG); } catch {}
       ui.chat = [];
@@ -1714,6 +1997,9 @@ async function activateAccountSession() {
       syncUiRoleFromAuth();
       window.HydrobotData?.setMode?.('live');
       await loadUserFarms();
+      if (!isAccountAppMode() || !AuthState.session) {
+        return;
+      }
       if (AuthState.farmLoadStatus === 'ready' && isUuid(AuthState.currentFarmId)) {
         activeAccountUserId = uid;
       }
@@ -1785,6 +2071,11 @@ function checkDemoCreateAllowed() {
 
 async function loadUserFarms() {
   if (!sbClient || !AuthState.user) return;
+  const storageKey = getSupabaseStorageKey(sbClient?.supabaseUrl);
+  if (AuthState.session && !isValidJwtStructure(AuthState.session.access_token)) {
+    handleInvalidSupabaseSession(storageKey);
+    return;
+  }
   AuthState.farmLoadStatus = 'loading';
   AuthState.farmLoadError = '';
   try {
@@ -1793,11 +2084,27 @@ async function loadUserFarms() {
       sbClient.from('farms').select('id, name, location'),
       sbClient.from('farm_members').select('farm_id, user_id, role'),
     ]);
-    if (farmsRes.error) throw farmsRes.error;
-    if (membersRes.error) throw membersRes.error;
+    if (farmsRes?.error) {
+      if (farmsRes.status && !farmsRes.error.status) farmsRes.error.status = farmsRes.status;
+      throw farmsRes.error;
+    }
+    if (farmsRes?.status === 401 || farmsRes?.status === 403) {
+      const err = new Error(`Unauthorized (${farmsRes.status})`);
+      err.status = farmsRes.status;
+      throw err;
+    }
+    if (membersRes?.error) {
+      if (membersRes.status && !membersRes.error.status) membersRes.error.status = membersRes.status;
+      throw membersRes.error;
+    }
+    if (membersRes?.status === 401 || membersRes?.status === 403) {
+      const err = new Error(`Unauthorized (${membersRes.status})`);
+      err.status = membersRes.status;
+      throw err;
+    }
     AuthState.error = '';
-    let farmsRows = Array.isArray(farmsRes.data) ? farmsRes.data : [];
-    let memberRows = Array.isArray(membersRes.data) ? membersRes.data : [];
+    let farmsRows = Array.isArray(farmsRes?.data) ? farmsRes.data : [];
+    let memberRows = Array.isArray(membersRes?.data) ? membersRes.data : [];
     if (farmsRows.length === 0 && isAccountAppMode() && window.SupabaseSync) {
       const createdFarmId = await window.SupabaseSync.ensureDefaultFarm(sbClient, AuthState.user);
       if (createdFarmId) {
@@ -1805,8 +2112,23 @@ async function loadUserFarms() {
           sbClient.from('farms').select('id, name, location'),
           sbClient.from('farm_members').select('farm_id, user_id, role'),
         ]);
-        if (!f2.error && Array.isArray(f2.data)) farmsRows = f2.data;
-        if (!m2.error && Array.isArray(m2.data)) memberRows = m2.data;
+        if (f2?.error) {
+          if (f2.status && !f2.error.status) f2.error.status = f2.status;
+          if (isInvalidSupabaseAuthError(f2.error, f2.status)) throw f2.error;
+        }
+        if (m2?.error) {
+          if (m2.status && !m2.error.status) m2.error.status = m2.status;
+          if (isInvalidSupabaseAuthError(m2.error, m2.status)) throw m2.error;
+        }
+        if (!f2?.error && Array.isArray(f2?.data)) farmsRows = f2.data;
+        if (!m2?.error && Array.isArray(m2?.data)) memberRows = m2.data;
+      }
+    }
+    if (farmsRows.length === 0 && AuthState.session) {
+      const sessionValid = await verifySupabaseSessionStillValid();
+      if (!sessionValid) {
+        handleInvalidSupabaseSession(storageKey);
+        return;
       }
     }
     AuthState.farmMembers = memberRows;
@@ -1850,6 +2172,23 @@ async function loadUserFarms() {
       await Store.loadActiveMode();
     }
   } catch (e) {
+    if (isInvalidSupabaseAuthError(e, e?.status)) {
+      console.warn('Supabase session invalid/unauthorized while loading farm workspace:', e);
+      handleInvalidSupabaseSession(storageKey);
+      return;
+    }
+    if (AuthState.session && !isValidJwtStructure(AuthState.session.access_token)) {
+      handleInvalidSupabaseSession(storageKey);
+      return;
+    }
+    if (!isLikelyNetworkOrServerOutage(e, e?.status) && AuthState.session) {
+      const sessionValid = await verifySupabaseSessionStillValid();
+      if (!sessionValid) {
+        console.warn('Supabase session verification failed while loading farm workspace:', e);
+        handleInvalidSupabaseSession(storageKey);
+        return;
+      }
+    }
     console.warn('Failed to load user farms from Supabase:', e);
     AuthState.farms = [];
     AuthState.currentFarmId = '';
@@ -1919,7 +2258,7 @@ function renderWelcome() {
 
         <footer class="hb-foot">
           <p class="hb-foot-cap">Climate Telemetry · 3D Live Garden · AI Crop Diagnostics</p>
-          <p class="hb-foot-brand">Hydrobot AI</p>
+          <p class="hb-foot-brand">Hydrobot AI <span class="hb-foot-powered">· Powered by Hydrovest Technology</span></p>
         </footer>
       </div>
     </div>
@@ -1971,6 +2310,7 @@ function renderSignIn() {
           <button type="button" class="btn sm" data-act="enter-demo">${ic('spark')}Explore Demo</button>
         </div>
       </div>
+      <p class="hb-powered-by">Powered by Hydrovest Technology</p>
     </div>
   `;
 }
@@ -2018,6 +2358,7 @@ function renderSignUp() {
           <button type="button" class="btn sm" data-act="enter-demo">${ic('spark')}Explore Demo</button>
         </div>
       </div>
+      <p class="hb-powered-by">Powered by Hydrovest Technology</p>
     </div>
   `;
 }
@@ -2042,6 +2383,7 @@ function renderForgot() {
           Remembered your password? <a href="#" data-act="auth-nav" data-view="signin">Sign in</a>
         </div>
       </div>
+      <p class="hb-powered-by">Powered by Hydrovest Technology</p>
     </div>
   `;
 }
@@ -2078,6 +2420,7 @@ function renderVerifyEmail() {
           </div>
         `}
       </div>
+      <p class="hb-powered-by">Powered by Hydrovest Technology</p>
     </div>
   `;
 }
@@ -2173,6 +2516,7 @@ function renderNav() {
         <button class="btn sm primary" data-act="exit-to-auth" data-view="signup" style="justify-content:center">Create account</button>
         <button class="btn sm" data-act="exit-to-auth" data-view="welcome" style="justify-content:center;background:transparent;color:#cfe2d7;border-color:rgba(255,255,255,.22)">Exit demo</button>
       </div>
+      <div class="side-powered">Powered by Hydrovest Technology</div>
     `;
     return;
   }
@@ -2181,6 +2525,7 @@ function renderNav() {
     <div class="row"><b>${esc(userName)}</b> <span class="tag" style="text-transform:capitalize">${esc(AuthState.role)}</span></div>
     <div class="row"><span class="dot" style="background:var(--ok)"></span>Real Account · Connected</div>
     <button class="btn" data-act="auth-signout" style="width:100%;margin-top:4px;font-size:.78rem;padding:5px">Sign out</button>
+    <div class="side-powered">Powered by Hydrovest Technology</div>
   `;
 }
 
@@ -2263,6 +2608,7 @@ function render() {
   const isLandingWelcome = isSignedOut && AuthState.authView === 'welcome';
 
   document.body.classList.toggle('hb-landing-mode', isLandingWelcome);
+  document.body.classList.toggle('hb-auth-mode', isSignedOut);
   view.classList.toggle('is-landing', isLandingWelcome);
 
   if (isSignedOut) {
@@ -4271,8 +4617,9 @@ const profileHtml = () => {
   if (isAccountAppMode() && AuthState.user) {
     return `<div class="split" style="margin-bottom:12px"><span class="avatar" style="width:40px;height:40px">${esc(u.name.split(' ').map(x => x[0]).join('').slice(0, 2).toUpperCase())}</span><div><b>${esc(u.name)}</b><div class="small muted">${esc(AuthState.profile?.email || AuthState.user.email || '')}</div><div class="small muted">${esc(u.role)} · ${esc(activeFarmName())}</div></div></div>
       ${editFarmBtn}
-      <hr style="border:0;border-top:1px solid var(--line);margin:12px 0">
-      <button class="btn" data-act="auth-signout" style="width:100%">Sign out</button>`;
+        <hr style="border:0;border-top:1px solid var(--line);margin:12px 0">
+      <button class="btn" data-act="auth-signout" style="width:100%">Sign out</button>
+      <div class="hb-powered-by is-menu">Powered by Hydrovest Technology</div>`;
   }
   const used = Number(Store.demoMeta?.used || 0);
   const limit = Number(Store.demoMeta?.limit || DEMO_MAX_ENTRIES);
@@ -4283,7 +4630,8 @@ const profileHtml = () => {
   <div style="display:grid;gap:8px">
     <button class="btn primary" data-act="exit-to-auth" data-view="signup" style="width:100%">Create free account</button>
     <button class="btn" data-act="auth-signout" style="width:100%">Exit Demo Mode</button>
-  </div>`;
+  </div>
+  <div class="hb-powered-by is-menu">Powered by Hydrovest Technology</div>`;
 };
 
 const mobileUtilHtml = () => {
@@ -4369,6 +4717,7 @@ const mobileUtilHtml = () => {
         ${Object.keys(ROLES).map(r => `<option ${r === ui.role ? 'selected' : ''}>${r}</option>`).join('')}
       </select>
       <button class="btn" data-act="auth-signout" style="width:100%">Exit Demo Mode</button>` : `<button class="btn" data-act="auth-signout" style="width:100%">Sign out</button>`}
+      <div class="hb-powered-by is-menu">Powered by Hydrovest Technology</div>
     </div>
   </div>`;
 };
@@ -4766,7 +5115,9 @@ document.addEventListener('submit', async e => {
       AuthState.session = data.session;
       AuthState.user = data.user;
       await activateAccountSession();
-      toast('Signed in to your clean Real Account workspace.');
+      if (isAccountAppMode() && AuthState.session) {
+        toast('Signed in to your clean Real Account workspace.');
+      }
     } catch (er) {
       AuthState.error = er?.message || 'Invalid email or password.';
     }

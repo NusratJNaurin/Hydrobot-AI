@@ -83,6 +83,9 @@ p{margin:0}
 .side-foot{border-top:1px solid var(--side-line);padding:14px 20px;font-size:.76rem;color:var(--side-dim);display:grid;gap:6px}
 .dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
 .side-foot .row{display:flex;align-items:center;gap:8px}
+.side-powered{font-size:.69rem;color:var(--side-dim);opacity:.78;letter-spacing:.01em;padding-top:4px}
+.app-foot{margin-top:auto;padding:0 max(24px,env(safe-area-inset-right,0px)) 18px max(24px,env(safe-area-inset-left,0px));font-size:.72rem;font-weight:500;color:var(--muted);opacity:.76;letter-spacing:.01em}
+body.hb-landing-mode .app-foot,body.hb-auth-mode .app-foot{display:none}
 
 /* Main */
 .main{margin-left:var(--side-w);min-height:100%;display:flex;flex-direction:column;min-width:0}
@@ -846,6 +849,26 @@ body.hb-landing-mode::before{display:none}
 }
 .hb-foot-brand{
   color:rgba(244,250,247,.75);
+}
+.hb-foot-powered{
+  font-weight:500;
+  font-size:.77rem;
+  opacity:.82;
+}
+.hb-powered-by{
+  text-align:center;
+  font-size:.73rem;
+  font-weight:500;
+  letter-spacing:.01em;
+  color:var(--muted);
+  opacity:.78;
+  margin-top:14px;
+}
+.hb-powered-by.is-menu{
+  margin-top:10px;
+  padding-top:8px;
+  border-top:1px solid var(--line-2);
+  font-size:.7rem;
 }
 
 /* Auth Form Extensions */
